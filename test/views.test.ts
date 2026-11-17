@@ -18,7 +18,6 @@ import { renderReplies, taskToolRenderers } from "../src/views.ts";
 
 const task: TaskView = {
   id: "0123456789abcdef",
-  level: 3,
   description: "Review changes",
   execution: { provider: "p", model: "m", thinking: "off" },
   sessionFile: "native.jsonl",
@@ -89,14 +88,10 @@ test("a request row names the action and the task; expanding it shows the instru
   const rows: [Tool, object, string][] = [
     [
       "sub_task",
-      { level: 3, prompt: "Inspect\nauth", description: "Review auth" },
-      "Delegate · Review auth · lvl 3",
+      { prompt: "Inspect\nauth", description: "Review auth" },
+      "Delegate · Review auth",
     ],
-    [
-      "sub_task",
-      { level: 2, prompt: "Inspect\nauth" },
-      "Delegate · Inspect auth · lvl 2",
-    ],
+    ["sub_task", { prompt: "Inspect\nauth" }, "Delegate · Inspect auth"],
     [
       "sub_message",
       { id: task.id, message: "Use production." },
@@ -173,7 +168,7 @@ test("expanding a result shows the whole reply and where the task ran", () => {
   for (const part of [
     "Response · Task: Review changes",
     `ID: ${task.id}`,
-    "Level 3 · p/m:off",
+    "p/m:off",
     "Session: native.jsonl",
     "1200 ms · 2 turns · 5 tools · 300 tokens",
     "Question?",
@@ -241,7 +236,7 @@ test("rows fit any width, sanitize what children wrote and survive malformed his
             outputPad,
           }),
           ...reply(replyBatch([task, hostile]), expanded, width, outputPad),
-          ...call("sub_task", { level: 3, prompt: unsafe }, expanded, width),
+          ...call("sub_task", { prompt: unsafe }, expanded, width),
         ];
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width);

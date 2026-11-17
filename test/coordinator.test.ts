@@ -77,7 +77,7 @@ function setup(maxWorkers = 1) {
     onSettled,
   });
   const start = (prompt = "brief") =>
-    c.start({ prompt, description: prompt, level: 3, worker: options });
+    c.start({ prompt, description: prompt, worker: options });
   return { c, workers, start, onSettled };
 }
 
@@ -472,7 +472,6 @@ describe("retained reports", () => {
       c.start({
         prompt: "work",
         description: "work",
-        level: 1,
         worker: options,
       });
     start();

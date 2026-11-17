@@ -16,7 +16,6 @@ const task = (fields: Partial<TaskView> = {}): TaskView => ({
   id: "a",
   description: "Investigate",
   sessionFile: "native.jsonl",
-  level: 7,
   execution: { provider: "p", model: "m", thinking: "off" },
   status: "active",
   activity: "cmd",

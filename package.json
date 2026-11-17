@@ -16,7 +16,6 @@
   "files": [
     "index.ts",
     "src",
-    "instructions",
     "docs"
   ],
   "scripts": {

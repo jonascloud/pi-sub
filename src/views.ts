@@ -14,7 +14,6 @@ type Args = {
   description?: string;
   prompt?: string;
   message?: string;
-  level?: number;
   action?: string;
   wait?: boolean;
   finish?: boolean;
@@ -102,7 +101,7 @@ function details(task: TaskDetails): string {
   return [
     `Task: ${task.description}`,
     `ID: ${task.id}`,
-    `Level ${task.level} · ${task.execution}`,
+    task.execution,
     `Session: ${task.sessionFile}`,
     ...(task.report ? [reportLink(task.report)] : []),
     `${task.elapsedMs} ms · ${task.turns} turns · ${task.toolUses} tools · ${task.tokens} tokens`,
@@ -137,7 +136,7 @@ export function taskToolRenderers(tool: Tool): ToolRenderers {
           "all tasks",
         80,
       );
-      const head = `${action} · ${name}${tool === "sub_task" && args.level ? ` · lvl ${args.level}` : ""}`;
+      const head = `${action} · ${name}`;
       const body = args.report
         ? `Byte offset: ${args.offset ?? 0}`
         : (args.prompt ?? args.message);

@@ -22,7 +22,6 @@ afterEach(() => {
 });
 const task: TaskView = {
   id: "task-1",
-  level: 3,
   description: "Review changes",
   execution: { provider: "p", model: "m", thinking: "off" },
   sessionFile: "native.jsonl",

@@ -12,11 +12,8 @@ const child = process.env.PI_SUB_CHILD === "1";
 const large = child && process.env.WORKER_TEST_LARGE_CHILD;
 const call = (...tools) =>
   fauxAssistantMessage(tools, { stopReason: "toolUse" });
-const task = (
-  level = 3,
-  prompt = "Return a test response.",
-  description = "Test task",
-) => fauxToolCall("sub_task", { level, prompt, description });
+const task = (prompt = "Return a test response.", description = "Test task") =>
+  fauxToolCall("sub_task", { prompt, description });
 
 function reply({ messages }) {
   const user = messages.findLastIndex((m) => m.role === "user");
@@ -59,8 +56,8 @@ function reply({ messages }) {
       switch (scenario) {
         case "batch":
           return call(
-            task(3, undefined, "First review"),
-            task(3, undefined, "Second review"),
+            task(undefined, "First review"),
+            task(undefined, "Second review"),
             fauxToolCall("bash", {
               command: "while [ ! -f parent-release ]; do sleep 0.05; done",
               timeout: 20,
@@ -96,14 +93,12 @@ function reply({ messages }) {
               finish: true,
             }),
           );
-        case "level":
-          return call(task(Number(arg)));
         case "failure":
-          return call(task(3, "integration:child-error"));
+          return call(task("integration:child-error"));
         case "delegate":
         case "read-via-wait":
         case "notify":
-        case "probe-global":
+        case "probe":
         case "pause":
         case "retry":
           return call(task());

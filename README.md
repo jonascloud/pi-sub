@@ -1,6 +1,6 @@
 # pi-sub
 
-A small coordinator for native [Pi](https://pi.dev) subagents. Pi owns conversation history, tools, compaction and retries; pi-sub owns model routing, task and process lifetime, and compact presentation.
+A small coordinator for native [Pi](https://pi.dev) subagents. Pi owns conversation history, tools, compaction and retries; pi-sub owns subagent model selection, task and process lifetime, and compact presentation.
 
 A **task** owns a native Pi session. Each **execution** is a fresh `pi --mode json --print` process on that session. A reply may be a question, and an execution may fail: a follow-up continues the session either way, and explicit acceptance removes the task. Ready and paused tasks hold no process.
 
@@ -14,43 +14,25 @@ pi install git:github.com/jonascloud/pi-sub
 
 Use `/reload` after installation or source changes.
 
-## Model ladder
+## Subagent model
 
-Configure `piSub.ladder` in native Pi settings. Profile defaults live in `<agent-dir>/settings.json` (normally `~/.pi/agent/settings.json`; `PI_CODING_AGENT_DIR` selects another profile). A trusted project's `.pi/settings.json` can override or add individual rungs. This is a format example, not a default:
+Run `/sub:model` to see the current selection and choose the model and thinking level for new tasks. To narrow a large catalog, use a filter such as `/sub:model sonnet`. The choice is saved for the Pi profile in `<agent-dir>/pi-sub-model.json` (normally `~/.pi/agent/pi-sub-model.json`). It does not change the parent model.
 
-```json
-{
-  "piSub": {
-    "ladder": {
-      "3": "provider/fast-model:off",
-      "6": "provider/reasoning-model:medium",
-      "8": "provider/reasoning-model:high"
-    }
-  }
-}
-```
+Each new task uses the saved selection immediately, without a reload. Queued tasks and follow-ups keep the model and thinking level assigned at creation. Multiple tasks can run in parallel on the same model. If no model is configured, or the selected execution is unavailable, pi-sub reports an error instead of substituting another model. The parent's model cycling scope does not restrict the picker.
 
-Strength is a rough local scale with workload anchors, not a benchmark score: 1–2 narrow mechanical work, 3–4 bounded routine implementation, 5–6 multi-file changes and moderate analysis, 7–8 complex design and debugging, 9–10 the hardest, highly uncertain work. Unused levels stay empty. An empty project ladder `{}` inherits profile rungs; it does not disable delegation. There is no per-rung delete or off switch, and `false` and `null` are invalid. If the effective ladder has no rungs, delegation fails with an explicit unconfigured error.
-
-Each task requests a minimum level. On task creation, routing picks the first natively available rung at or above it and fails explicitly if there is none. The model and thinking level stay fixed for the task's lifetime, including queueing and continuations. New tasks use the effective settings snapshot; existing tasks retain their selection and authorization. Manual edits take effect according to Pi's settings reload lifecycle; `/reload` disposes open tasks. Native execution capability can still fail. The ladder authorizes delegation independently of the parent's model scope.
-
-pi-sub reads effective settings but never writes them or falls back to the old `<agent-dir>/pi-sub-config.json`. To migrate once, manually copy its rung mapping into `piSub.ladder` in the desired settings scope, preserving other settings. To create or revise it, ask your coding agent to follow [the ladder setup guide](instructions/create-model-ladder.md), for example from this checkout:
-
-```sh
-pi @instructions/create-model-ladder.md "Help me create or revise my pi-sub model ladder."
-```
+Upgrading from `piSub.ladder`? Choose your model once with `/sub:model`; the old setting is ignored and can be removed.
 
 ## Parent tools
 
 | Tool          | Contract                                                                                                                                                                                    |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sub_task`    | Start bounded work with required `level` (integer 1–10) and `prompt`, plus optional `description`. Returns an ID immediately.                                                               |
+| `sub_task`    | Start bounded work with a `prompt` and optional `description`. Returns an ID immediately.                                                               |
 | `sub_message` | Send `{ id, message }`. Updates queued input or stops active execution, waits for closure, then continues the same session with the correction. Also answers ready, failed or paused tasks. |
 | `sub_result`  | Inspect `{ id, wait?, timeout?, finish? }`, or page `{ report, offset?, limit? }`. `finish: true` explicitly accepts/removes a ready task.                                                              |
 | `sub_control` | `pause`, `continue` or `stop`, with optional `id`; omit it to control all applicable tasks. Stopping never rolls back side effects.                                                         |
 
 ```text
-sub_task({ level: 3, prompt: "Inspect the authentication entry points without modifying files.", description: "Review auth" })
+sub_task({ prompt: "Inspect the authentication entry points without modifying files.", description: "Review auth" })
 sub_result({ id: "<task-id>", wait: true, timeout: 30 })
 sub_message({ id: "<task-id>", message: "Use the production schema, then continue." })
 sub_result({ id: "<task-id>", finish: true })

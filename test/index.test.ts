@@ -13,7 +13,6 @@ import { ReportStore } from "../src/report-store.ts";
 const task = (id: string, fields: Partial<TaskView> = {}): TaskView => ({
   id,
   description: `Task ${id}`,
-  level: 3,
   execution: { provider: "test", model: "fake", thinking: "off" },
   sessionFile: `/sessions/${id}.jsonl`,
   status: "ready",
@@ -109,9 +108,11 @@ beforeEach(() => {
           ),
         ),
     );
-  vi.spyOn(models, "availableModels").mockReturnValue([
-    { provider: "test", model: "fake", thinking: ["off"] },
-  ]);
+  vi.spyOn(models, "resolveModel").mockReturnValue({
+    provider: "test",
+    model: "fake",
+    thinking: "off",
+  });
 });
 afterEach(async () => {
   await turn();
@@ -131,9 +132,6 @@ function setup() {
     { description: string; execute: (...args: any[]) => Promise<any> }
   >();
   const sendMessage = vi.fn();
-  const getSettings = vi.fn<() => object>(() => ({
-    piSub: { ladder: { 6: "test/fake:off" } },
-  }));
   const renderers: string[] = [];
   const notify = vi.fn();
   const abort = vi.fn();
@@ -148,7 +146,6 @@ function setup() {
     ui: { notify },
   } as unknown as ExtensionContext;
   piSub({
-    getSettings,
     on: (name: string, handler: (event: any, ctx: any) => any) =>
       handlers.set(name, handler),
     registerCommand: (name: string, command: any) =>
@@ -180,7 +177,6 @@ function setup() {
     JSON.parse(result.content[0]!.text);
   return {
     ctx,
-    getSettings,
     emit,
     commands,
     tools,
@@ -195,8 +191,8 @@ function setup() {
   };
 }
 
-test("adds four tools, three commands, one message view and one stable prompt section", () => {
-  const { tools, commands, renderers, emit, settle, getSettings } = setup();
+test("registers the delegation tools, commands and stable guidance", () => {
+  const { tools, commands, renderers, emit, settle } = setup();
   expect([...tools.keys()]).toEqual([
     "sub_task",
     "sub_message",
@@ -204,6 +200,7 @@ test("adds four tools, three commands, one message view and one stable prompt se
     "sub_control",
   ]);
   expect([...commands.keys()]).toEqual([
+    "sub:model",
     "sub:pause",
     "sub:continue",
     "sub:stop",
@@ -214,30 +211,26 @@ test("adds four tools, three commands, one message view and one stable prompt se
   emit("before_agent_start", { systemPromptOptions: options });
   const section = options.sections.pi_sub;
   expect(section).toContain("Delegate bounded work");
-  expect(section.split(models.STRENGTH_GUIDANCE)).toHaveLength(2);
-  expect(section).toMatch(/\n\nAvailable ladder levels \(snapshot\): 1–6\.$/);
   // Task state would rewrite the cached prompt prefix on every change.
   settle(task("a"), task("b", { status: "active" }));
   emit("before_agent_start", { systemPromptOptions: options });
   expect(options.sections.pi_sub).toBe(section);
-  vi.mocked(models.availableModels).mockReturnValue([]);
+  vi.mocked(models.resolveModel).mockImplementation(() => {
+    throw new Error("Choose a model with /sub:model.");
+  });
   emit("before_agent_start", { systemPromptOptions: options });
-  expect(options.sections.pi_sub).toContain("levels (snapshot): none.");
-  getSettings.mockReturnValue({ piSub: { ladder: false } });
-  emit("before_agent_start", { systemPromptOptions: options });
-  expect(options.sections.pi_sub).toMatch(
-    /Delegation unavailable: Invalid model ladder.*piSub\.ladder/,
+  expect(options.sections.pi_sub).toContain(
+    "Cannot start new subagents: Choose a model with /sub:model.",
   );
 });
 
-test("sub_task starts the first sufficient ladder rung in a private session directory", async () => {
+test("sub_task starts the selected model in a private session directory", async () => {
   const { call, body, ctx, emit } = setup();
   fake.start.mockImplementation(() => {
     fake.tasks.push(task("new", { status: "active", response: "" }));
     return "new";
   });
   const result = await call("sub_task", {
-    level: 3,
     prompt: "Inspect the entry points.",
     description: "Review auth",
   });
@@ -252,7 +245,6 @@ test("sub_task starts the first sufficient ladder rung in a private session dire
   expect(request).toMatchObject({
     prompt: "Inspect the entry points.",
     description: "Review auth",
-    level: 3,
     worker: {
       provider: "test",
       model: "fake",
@@ -273,9 +265,8 @@ test("sub_task starts the first sufficient ladder rung in a private session dire
   expect(existsSync(request.worker.sessionDir)).toBe(false);
 
   for (const refused of [
-    call("sub_task", { level: 3, prompt: "x" }, AbortSignal.abort()),
-    call("sub_task", { level: 7, prompt: "x" }),
-    call("sub_task", { level: 3, prompt: "x" }, undefined, {
+    call("sub_task", { prompt: "x" }, AbortSignal.abort()),
+    call("sub_task", { prompt: "x" }, undefined, {
       ...ctx,
       isProjectTrusted: () => false,
     } as ExtensionContext),

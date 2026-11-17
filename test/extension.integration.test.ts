@@ -15,6 +15,8 @@ import {
   RpcClient,
   getPackageDir,
   type JsonAgentSessionEvent,
+  type RpcExtensionUIRequest,
+  type RpcExtensionUIResponse,
 } from "@earendil-works/pi-coding-agent";
 
 async function eventually<T>(
@@ -35,7 +37,7 @@ async function eventually<T>(
 }
 async function host(
   env: Record<string, string> = {},
-  options: { ladder?: unknown; project?: unknown } = {},
+  options: { selection?: unknown } = {},
 ) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-sub-extension-"));
   const agentDir = join(cwd, "agent");
@@ -45,9 +47,6 @@ async function host(
     JSON.stringify({
       extensions: [resolve("test/fixtures/provider.js"), resolve("index.ts")],
       enabledModels: ["worker-test/fake"],
-      ...(Object.hasOwn(options, "ladder")
-        ? { piSub: { ladder: options.ladder } }
-        : { piSub: { ladder: { "6": "worker-test/fake:off" } } }),
       retry: {
         enabled: true,
         maxRetries: 2,
@@ -56,13 +55,14 @@ async function host(
       },
     }),
   );
-  if (options.project !== undefined) {
-    await mkdir(join(cwd, ".pi"), { recursive: true });
+  const selection = Object.hasOwn(options, "selection")
+    ? options.selection
+    : { provider: "worker-test", model: "fake", thinking: "off" };
+  if (selection !== undefined)
     await writeFile(
-      join(cwd, ".pi/settings.json"),
-      JSON.stringify(options.project),
+      join(agentDir, "pi-sub-model.json"),
+      JSON.stringify(selection),
     );
-  }
   const marker = join(cwd, "child-started");
   const client = new RpcClient({
     cliPath: join(getPackageDir(), "dist/cli.js"),
@@ -89,7 +89,7 @@ async function host(
         .filter((command) => command.name.startsWith("sub:"))
         .map((command) => command.name)
         .sort(),
-    ).toEqual(["sub:continue", "sub:pause", "sub:stop"]);
+    ).toEqual(["sub:continue", "sub:model", "sub:pause", "sub:stop"]);
     return { client, marker, dispose, cwd, agentDir };
   } catch (error) {
     await dispose();
@@ -337,7 +337,7 @@ test("native session replacement closes active children before removing their jo
 }, 30000);
 
 /** Real parent Pi + real child Pi; only the model provider is synthetic. */
-test("delegates from a file-authored ladder and reports original child usage once", async () => {
+test("delegates from a file-authored selection and reports original child usage once", async () => {
   const { client, dispose, cwd } = await host();
   try {
     await client.promptAndWait("integration:delegate", undefined, 20000);
@@ -394,25 +394,12 @@ test("delegates from a file-authored ladder and reports original child usage onc
   }
 }, 60000);
 
-test("trusted project settings merge ladder rungs and delegate outside model scope", async () => {
-  const { client, agentDir, cwd, dispose } = await host(
+test("the selected model delegates independently of the parent model scope", async () => {
+  const { client, dispose } = await host(
     { WORKER_TEST_TWO_MODELS: "1" },
-    {
-      ladder: { "4": "worker-test/fake:off", "6": "worker-test/fake:off" },
-      project: {
-        piSub: {
-          ladder: { "4": "worker-test/other:off", "7": "worker-test/fake:off" },
-        },
-      },
-    },
+    { selection: { provider: "worker-test", model: "other", thinking: "off" } },
   );
   try {
-    const global = join(agentDir, "settings.json");
-    const local = join(cwd, ".pi/settings.json");
-    const before = await Promise.all([
-      readFile(global, "utf8"),
-      readFile(local, "utf8"),
-    ]);
     expect((await client.getState()).model?.id).toBe("fake");
     await client.promptAndWait("integration:delegate", undefined, 20000);
     expect(await latestResult(client)).toMatchObject({ status: "accepted" });
@@ -421,51 +408,45 @@ test("trusted project settings merge ladder rungs and delegate outside model sco
     );
     if (!created || created.role !== "toolResult") throw Error("Missing task");
     expect(details(created).execution).toBe("worker-test/other:off");
-    for (const level of [5, 7]) {
-      await client.promptAndWait(
-        `integration:level:${level}`,
-        undefined,
-        20000,
-      );
-      const task = (await client.getMessages()).findLast(
-        (m) => m.role === "toolResult" && m.toolName === "sub_task",
-      );
-      if (!task || task.role !== "toolResult") throw Error("Missing task");
-      expect(task.isError).toBe(false);
-      expect(details(task).execution).toBe("worker-test/fake:off");
-    }
-    expect(
-      await Promise.all([readFile(global, "utf8"), readFile(local, "utf8")]),
-    ).toEqual(before);
   } finally {
     await dispose();
   }
 }, 30000);
 
-test("an empty project ladder inherits the global ladder", async () => {
-  const { client, dispose } = await host(
-    {},
-    { project: { piSub: { ladder: {} } } },
-  );
-  try {
-    await client.promptAndWait("integration:delegate", undefined, 20000);
-    expect(await latestResult(client)).toMatchObject({ status: "accepted" });
-  } finally {
-    await dispose();
-  }
-}, 30000);
-
-test("task routing remains frozen despite manual settings edits", async () => {
+test("picker changes apply to new tasks while continuations keep their model", async () => {
   const { client, agentDir, dispose } = await host({
     WORKER_TEST_TWO_MODELS: "1",
   });
   try {
     await client.promptAndWait("integration:read-via-wait", undefined, 20000);
     const first = await latestResult(client);
-    const path = join(agentDir, "settings.json");
-    const settings = JSON.parse(await readFile(path, "utf8"));
-    settings.piSub.ladder = { "6": "worker-test/other:off" };
-    await writeFile(path, JSON.stringify(settings));
+    const options: string[][] = [];
+    // RpcClient forwards extension UI events but has no API to answer them.
+    const unsubscribe = client.onEvent(
+      (event: JsonAgentSessionEvent | RpcExtensionUIRequest) => {
+        if (event.type !== "extension_ui_request" || event.method !== "select")
+          return;
+        options.push(event.options);
+        const response: RpcExtensionUIResponse = {
+          type: "extension_ui_response",
+          id: event.id,
+          value: options.length === 1 ? "worker-test/other" : "off",
+        };
+        client["process"]!.stdin!.write(`${JSON.stringify(response)}\n`);
+      },
+    );
+    try {
+      expect(await client.prompt("/sub:model")).toBe("handled");
+    } finally {
+      unsubscribe();
+    }
+    expect(options).toEqual([
+      expect.arrayContaining(["worker-test/other"]),
+      expect.arrayContaining(["off"]),
+    ]);
+    expect(
+      JSON.parse(await readFile(join(agentDir, "pi-sub-model.json"), "utf8")),
+    ).toEqual({ provider: "worker-test", model: "other", thinking: "off" });
     await client.promptAndWait("integration:refine-task", undefined, 20000);
     await client.promptAndWait("integration:accept", undefined, 20000);
     const continued = (await client.getMessages()).findLast(
@@ -477,30 +458,43 @@ test("task routing remains frozen despite manual settings edits", async () => {
       id: first.id,
       execution: "worker-test/fake:off",
     });
+    await client.promptAndWait("integration:delegate", undefined, 20000);
+    const fresh = (await client.getMessages()).findLast(
+      (m) => m.role === "toolResult" && m.toolName === "sub_task",
+    );
+    if (!fresh || fresh.role !== "toolResult")
+      throw Error("Missing fresh task");
+    expect(details(fresh)).toMatchObject({
+      execution: "worker-test/other:off",
+    });
+    expect(details(fresh).id).not.toBe(first.id);
   } finally {
     await dispose();
   }
 }, 40000);
 
 test.each([
-  ["missing", undefined, "No model ladder configured"],
-  ["empty", {}, "No model ladder configured"],
-  ["false", false, "Invalid model ladder"],
+  [
+    "unconfigured",
+    undefined,
+    /No subagent model configured\. Run \/sub:model to select one\./,
+  ],
+  [
+    "unavailable",
+    { provider: "worker-test", model: "missing", thinking: "off" },
+    /Subagent model worker-test\/missing is unavailable\. Check model availability or run \/sub:model to select another\./,
+  ],
 ])(
-  "%s effective ladder is rejected without changing settings",
-  async (_label, ladder, diagnostic) => {
-    const { client, agentDir, dispose } = await host({}, { ladder });
+  "an %s selection is rejected explicitly",
+  async (_label, selection, diagnostic) => {
+    const { client, dispose } = await host({}, { selection });
     try {
-      const path = join(agentDir, "settings.json");
-      const before = await readFile(path, "utf8");
-      await client.promptAndWait("accept", undefined, 20000);
-      await client.promptAndWait("integration:probe-global", undefined, 20000);
+      await client.promptAndWait("integration:probe", undefined, 20000);
       const result = (await client.getMessages()).findLast(
         (m) => m.role === "toolResult" && m.toolName === "sub_task",
       );
       expect(result).toMatchObject({ isError: true });
-      expect(JSON.stringify(result)).toContain(diagnostic);
-      expect(await readFile(path, "utf8")).toBe(before);
+      expect(JSON.stringify(result)).toMatch(diagnostic);
     } finally {
       await dispose();
     }

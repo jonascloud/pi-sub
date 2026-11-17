@@ -11,13 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Coordinator, isSettled, type TaskView } from "./src/coordinator.ts";
-import {
-  availableExecutions,
-  availableModels,
-  loadLadder,
-  selectExecution,
-  STRENGTH_GUIDANCE,
-} from "./src/models.ts";
+import { configureModel, resolveModel } from "./src/models.ts";
 import {
   errorResult,
   readReport,
@@ -32,8 +26,6 @@ import { mountWidget } from "./src/widget.ts";
 
 /** One stable instruction section; replies carry observations, not a manual. */
 const guidance = `Delegate bounded work when it justifies briefing and integration. Give the goal, scope, constraints, success criteria and decisive context. Prefer paths to copied content. Children share files and native instructions, not your conversation or UI.
-Choose the minimum sufficient level, not the nearest available one. The ladder selects the execution.
-${STRENGTH_GUIDANCE}
 Replies may be questions. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
 Interrupting you leaves children running. Do not resume children the user paused without their direction. Use reports internally; surface only material results, blockers or user decisions. No acknowledgement is needed.`;
 
@@ -157,19 +149,14 @@ export default function piSub(pi: ExtensionAPI): void {
     if (sessions) rmSync(sessions, { recursive: true, force: true });
   });
   pi.on("before_agent_start", (event, ctx) => {
-    let availability: string;
+    // Task state never belongs in the cached prompt prefix.
+    let section = guidance;
     try {
-      const max = availableExecutions(
-        loadLadder(pi.getSettings()),
-        availableModels(ctx),
-      ).at(-1)?.power;
-      availability = `Available ladder levels (snapshot): ${max ? (max === 1 ? "1" : `1–${max}`) : "none"}.`;
+      resolveModel(ctx);
     } catch (error) {
-      availability = `Delegation unavailable: ${reason(error)}`;
+      section += `\n\nCannot start new subagents: ${reason(error)}`;
     }
-    // Providers cache the prompt as a prefix and some resend the whole
-    // conversation when it changes: task state never belongs here.
-    event.systemPromptOptions.sections.pi_sub = `${guidance}\n\n${availability}`;
+    event.systemPromptOptions.sections.pi_sub = section;
   });
   pi.on("input", (event) => {
     if (event.source !== "interactive" && event.source !== "rpc") return;
@@ -219,6 +206,11 @@ export default function piSub(pi: ExtensionAPI): void {
       .list()
       .filter((task) => !status || task.status === status)
       .map((task) => task.id);
+  pi.registerCommand("sub:model", {
+    description:
+      "Choose the model and thinking level for new tasks. Optionally filter by name.",
+    handler: configureModel,
+  });
   pi.registerCommand("sub:pause", {
     description: "Pause one subagent by ID, or all of them and the parent.",
     handler: async (args, ctx) => {
@@ -276,11 +268,9 @@ export default function piSub(pi: ExtensionAPI): void {
       label: "Subagent",
       exposure: "model-only",
       executionMode: "sequential",
-      description:
-        "Start an asynchronous, self-contained task at the required minimum level.",
+      description: "Start an asynchronous, self-contained subagent task.",
       parameters: Type.Object(
         {
-          level: Type.Integer({ minimum: 1, maximum: 10 }),
           prompt: Type.String({ minLength: 1 }),
           description: Type.Optional(
             Type.String({ description: "Short task label." }),
@@ -293,15 +283,10 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
-          const execution = selectExecution(
-            loadLadder(pi.getSettings()),
-            args.level,
-            availableModels(ctx),
-          );
+          const execution = resolveModel(ctx);
           const id = coordinator.start({
             prompt: args.prompt,
             description: args.description || args.prompt.slice(0, 80),
-            level: args.level,
             worker: {
               ...execution,
               cwd: ctx.cwd,

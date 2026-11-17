@@ -1,202 +1,93 @@
-import { describe, expect, it } from "vitest";
-import type { Model } from "@earendil-works/pi-ai";
-import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
-import {
-  type AvailableModel,
-  type Ladder,
-  availableExecutions,
-  availableModels,
-  loadLadder,
-  selectExecution,
-} from "../src/models.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { configureModel, resolveModel } from "../src/models.ts";
 
-const configured = (ladder: unknown) => loadLadder({ piSub: { ladder } });
-const ladder: Ladder = [
-  { provider: "p", model: "cheap", thinking: "off", power: 2 },
-  { provider: "p", model: "main", thinking: "low", power: 6 },
-  { provider: "p", model: "main", thinking: "high", power: 8 },
-  { provider: "p", model: "top", thinking: "max", power: 10 },
-];
-const available: AvailableModel[] = [
-  { provider: "p", model: "cheap", thinking: ["off"] },
-  { provider: "p", model: "main", thinking: ["low", "high"] },
-  { provider: "p", model: "top", thinking: ["max"] },
-  { provider: "p", model: "outside", thinking: ["off"] },
-];
-describe("model ladder", () => {
-  it("validates every effective rung and parses exact references", () => {
-    expect(
-      configured({
-        "10": "openrouter/vendor/model:free:high",
-        "1": "p/m:off",
-      }),
-    ).toEqual([
-      { provider: "p", model: "m", thinking: "off", power: 1 },
-      {
-        provider: "openrouter",
-        model: "vendor/model:free",
-        thinking: "high",
-        power: 10,
-      },
-    ]);
-    for (const thinking of MODEL_THINKING_LEVELS) {
-      expect(configured({ "1": `p/m:${thinking}` })[0].thinking).toBe(thinking);
-    }
-    for (const key of [
-      "0",
-      "11",
-      "01",
-      "+1",
-      "1.0",
-      "1e0",
-      " 1",
-      "NaN",
-      "-1",
-      "1.5",
-      "version",
-    ]) {
-      expect(() => configured({ [key]: "p/m:low" }), key).toThrow(
-        /Invalid ladder rung/,
-      );
-    }
-    for (const entry of [
-      null,
-      [],
-      {},
-      1,
-      "",
-      "p/m",
-      "/m:low",
-      "p/:low",
-      "p/m:",
-      "p/m:auto",
-      "p/m:LOW",
-      " p/m:low",
-      "p/m:low\n",
-      "p/a b:low",
-      "p\t/m:low",
-      "p/m:\u00a0low",
-    ]) {
-      expect(
-        () => configured({ "1": "p/m:off", "10": entry }),
-        String(entry),
-      ).toThrow(/Invalid model/);
-    }
-    for (const value of [false, null, [], "{}", 1]) {
-      expect(() => configured(value)).toThrow(
-        /Expected piSub\.ladder to be an object/,
-      );
-      expect(() => loadLadder({ piSub: value })).toThrow(
-        /Expected piSub to be an object/,
-      );
-    }
-  });
-
-  it("reports missing or empty effective configuration with setup guidance", () => {
-    for (const settings of [{}, { piSub: {} }, { piSub: { ladder: {} } }]) {
-      expect(() => loadLadder(settings)).toThrow(
-        /No model ladder configured.*piSub\.ladder.*create-model-ladder\.md/,
-      );
-    }
-  });
-
-  it("uses the first currently available configured rung at or above the minimum", () => {
-    expect(selectExecution(ladder, 3, available)).toEqual({
-      provider: "p",
-      model: "main",
-      thinking: "low",
-      power: 6,
-    });
-    expect(selectExecution(ladder, 7, available).power).toBe(8);
-    const highOnly = [
-      { provider: "p", model: "main", thinking: ["high"] },
-    ] satisfies AvailableModel[];
-    expect(selectExecution(ladder, 3, highOnly).power).toBe(8);
-    expect(selectExecution(ladder, 9, available).power).toBe(10);
-    expect(() => selectExecution(ladder, 1, [])).toThrow(/No available/);
-    expect(() => selectExecution(ladder, 7, available.slice(0, 1))).toThrow();
-    expect(() => selectExecution([], 1, available)).toThrow();
-    expect(() =>
-      selectExecution(ladder, 1, [
-        { provider: "other", model: "main", thinking: ["low"] },
-      ]),
-    ).toThrow();
-    for (const level of [0, 11, 1.5, NaN, Infinity])
-      expect(() => selectExecution(ladder, level, available)).toThrow(
-        /integer/,
-      );
-    expect(available).toHaveLength(4);
-  });
-
-  it("available ranges and dispatch agree for sparse, empty and unsupported ladders", () => {
-    const cases: [Ladder, AvailableModel[], number[]][] = [
-      [ladder, available, [2, 6, 8, 10]],
-      [ladder, [{ provider: "p", model: "main", thinking: ["high"] }], [8]],
-      [ladder, [{ provider: "p", model: "main", thinking: ["off"] }], []],
-      [ladder, [{ provider: "other", model: "main", thinking: ["high"] }], []],
-      [ladder, [], []],
-      [[], available, []],
-      [
-        [{ provider: "p", model: "cheap", thinking: "off", power: 1 }],
-        available,
-        [1],
-      ],
-    ];
-    for (const [configured, native, powers] of cases) {
-      expect(
-        availableExecutions(configured, native).map((entry) => entry.power),
-      ).toEqual(powers);
-      const max = powers.at(-1) ?? 0;
-      for (let level = 1; level <= 10; level++) {
-        if (level <= max)
-          expect(selectExecution(configured, level, native).power).toBe(
-            powers.find((power) => power >= level),
-          );
-        else
-          expect(() => selectExecution(configured, level, native)).toThrow(
-            /No available/,
-          );
-      }
-    }
-  });
-});
-
-it("uses all native availability regardless of parent scope or thinking pins", () => {
-  const model = {
-    id: "fake",
-    provider: "test",
-    api: "openai-responses",
-    name: "Fake",
-    reasoning: false,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1024,
-    maxTokens: 256,
-  } as Model<any>;
-  const another = { ...model, id: "another" };
-  const ctx = {
-    model,
+let dir: string;
+vi.mock("@earendil-works/pi-coding-agent", () => ({ getAgentDir: () => dir }));
+const model = { provider: "p", id: "vendor/m", reasoning: false };
+const choice = { provider: "p", model: "vendor/m", thinking: "off" };
+const context = (answers: (string | undefined)[] = [], models = [model]) =>
+  ({
+    hasUI: true,
     scopedModels: [],
-    modelRegistry: { getAvailable: () => [model, another] },
-  };
-  const expected = [
-    { provider: "test", model: "fake", thinking: ["off"] },
-    { provider: "test", model: "another", thinking: ["off"] },
-  ];
-  expect(availableModels(ctx as never)).toEqual(expected);
-  expect(
-    availableModels({
-      ...ctx,
-      scopedModels: [{ model, thinkingLevel: "high" }],
-    } as never),
-  ).toEqual(expected);
-  expect(
-    availableModels({
-      ...ctx,
-      modelRegistry: { getAvailable: () => [another] },
-    } as never),
-  ).toEqual([expected[1]]);
-  expect(
-    availableModels({ modelRegistry: { getAvailable: () => [] } } as never),
-  ).toEqual([]);
+    modelRegistry: { getAvailable: () => models },
+    ui: { select: vi.fn(async () => answers.shift()), notify: vi.fn() },
+  }) as any;
+const path = () => join(dir, "pi-sub-model.json");
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "pi-sub-model-"));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("subagent model", () => {
+  it("requires explicit configuration", () => {
+    expect(() => resolveModel(context())).toThrow(
+      "No subagent model configured. Run /sub:model to select one.",
+    );
+  });
+  it("resolves the exact native model independently of parent scope", () => {
+    writeFileSync(path(), JSON.stringify(choice));
+    expect(resolveModel(context())).toEqual(choice);
+    expect(() => resolveModel(context([], []))).toThrow(
+      "Subagent model p/vendor/m is unavailable. Check model availability or run /sub:model to select another.",
+    );
+    writeFileSync(path(), JSON.stringify({ ...choice, thinking: "high" }));
+    expect(() => resolveModel(context())).toThrow(
+      "Subagent model p/vendor/m does not support thinking level high. Run /sub:model to select a supported level.",
+    );
+  });
+  it("rejects malformed configuration without falling back", () => {
+    for (const value of [
+      "{",
+      "null",
+      JSON.stringify({ ...choice, thinking: "" }),
+      "{} ",
+    ]) {
+      writeFileSync(path(), value);
+      expect(() => resolveModel(context())).toThrow(
+        /Invalid model configuration.*\/sub:model/,
+      );
+    }
+  });
+  it("skips thinking selection when only one level is supported", async () => {
+    const ctx = context(["p/vendor/m"]);
+    await configureModel("", ctx);
+    expect(ctx.ui.select.mock.calls[0][0]).toContain("not configured");
+    expect(ctx.ui.select).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(path(), "utf8"))).toEqual(choice);
+    expect(resolveModel(ctx)).toEqual(choice);
+  });
+  it("does not write when either selection is cancelled", async () => {
+    const original = JSON.stringify(choice);
+    writeFileSync(path(), original);
+    const reasoning = { ...model, reasoning: true };
+    for (const answers of [[undefined], ["p/vendor/m", undefined]]) {
+      const ctx = context(answers, [reasoning]);
+      await configureModel("", ctx);
+      expect(ctx.ui.select.mock.calls[0][0]).toContain("p/vendor/m:off");
+      expect(readFileSync(path(), "utf8")).toBe(original);
+    }
+  });
+  it("filters case-insensitively, sorts and prioritizes the saved model and thinking", async () => {
+    const reasoning = { ...model, reasoning: true };
+    const other = { ...reasoning, id: "alpha" };
+    writeFileSync(path(), JSON.stringify({ ...choice, thinking: "high" }));
+    const ctx = context(["p/vendor/m", "low"], [reasoning, other]);
+    await configureModel("P/", ctx);
+    expect(ctx.ui.select.mock.calls[0][1]).toEqual(["p/vendor/m", "p/alpha"]);
+    expect(ctx.ui.select.mock.calls[1][1][0]).toBe("high");
+    expect(JSON.parse(readFileSync(path(), "utf8")).thinking).toBe("low");
+    const filtered = context([undefined], [reasoning, other]);
+    await configureModel("ALPHA", filtered);
+    expect(filtered.ui.select.mock.calls[0][1]).toEqual(["p/alpha"]);
+    const none = context([], [reasoning]);
+    await configureModel("missing", none);
+    expect(none.ui.select).not.toHaveBeenCalled();
+    expect(none.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("No available models match"),
+      "info",
+    );
+  });
 });

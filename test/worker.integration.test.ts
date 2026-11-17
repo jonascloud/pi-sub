@@ -131,7 +131,6 @@ test("native continuation refuses a deleted journal and keeps prior task usage",
     const id = coordinator.start({
       prompt: "Keep this original instruction.",
       description: "journal integrity",
-      level: 1,
       worker: { ...options, sessionDir: join(dir, "sessions") },
     });
     const first = await coordinator.wait(id, undefined, 15000);
@@ -171,7 +170,6 @@ test("a crashed native child continues on its session once its failure is answer
     const id = coordinator.start({
       prompt: "Keep this original instruction.",
       description: "transient crash",
-      level: 1,
       worker: {
         ...options,
         sessionDir: join(dir, "sessions"),

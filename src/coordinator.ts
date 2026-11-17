@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
+import type { ModelChoice } from "./models.ts";
 import { addUsage, usageDelta } from "./usage.ts";
 import { ReportStore, type ReportRef } from "./report-store.ts";
 import { captureReport, excerpt, oneLine, PREVIEW_BYTES } from "./reports.ts";
@@ -17,8 +18,7 @@ export type TaskStatus = "queued" | "active" | "paused" | "ready" | "failed";
 export interface TaskView {
   id: string;
   description: string;
-  level: number;
-  execution: Pick<WorkerOptions, "provider" | "model" | "thinking">;
+  execution: ModelChoice;
   sessionFile: string;
   /** Accepted and stopped describe a task at its removal. */
   status: TaskStatus | "accepted" | "stopped";
@@ -113,7 +113,6 @@ export class Coordinator {
     return {
       id: t.id,
       description: t.description,
-      level: t.level,
       execution: {
         provider: t.options.provider,
         model: t.options.model,
@@ -162,7 +161,6 @@ export class Coordinator {
   start(request: {
     prompt: string;
     description: string;
-    level: number;
     worker: WorkerOptions;
   }): string {
     if (this.disposed) throw new Error("Coordinator disposed");
@@ -172,7 +170,6 @@ export class Coordinator {
     this.tasks.set(id, {
       id,
       description: oneLine(request.description),
-      level: request.level,
       sessionFile: resolve(
         request.worker.cwd,
         request.worker.sessionDir,

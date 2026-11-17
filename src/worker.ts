@@ -1,4 +1,4 @@
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ModelChoice } from "./models.ts";
 import { contentText, type Usage } from "@earendil-works/pi-ai";
 import {
   getPackageDir,
@@ -12,11 +12,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { addUsage } from "./usage.ts";
 
-export interface WorkerOptions {
+export interface WorkerOptions extends ModelChoice {
   cwd: string;
-  provider: string;
-  model: string;
-  thinking: ThinkingLevel;
   name: string;
   sessionDir: string;
   cliPath?: string;

@@ -65,7 +65,6 @@ function taskDetails(task: TaskView) {
   return {
     id: task.id,
     description: oneLine(task.description),
-    level: task.level,
     execution: `${task.execution.provider}/${task.execution.model}:${task.execution.thinking}`,
     sessionFile: task.sessionFile,
     status: task.status,
