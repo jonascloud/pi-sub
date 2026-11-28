@@ -2,181 +2,168 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
+  type ExtensionCommandContext,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
-export type { ThinkingLevel };
-
-export const STRENGTH_GUIDANCE =
-  "Levels (approximate, not benchmark guarantees): 1–2 mechanical/narrow; 3–4 routine implementation; 5–6 multi-file work/moderate analysis; 7–8 complex design/debugging; 9–10 hardest, highly uncertain work.";
-export interface AvailableModel {
-  provider: string;
-  model: string;
-  thinking: ThinkingLevel[];
-}
-export type Ladder = Record<string, string>;
-export interface Execution {
+export interface ModelChoice {
   provider: string;
   model: string;
   thinking: ThinkingLevel;
-  power: number;
 }
 
-const thinkingLevels = new Set<string>([
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-]);
+const configPath = () => join(getAgentDir(), "pi-sub-model.json");
 
-export const ladderPath = (): string =>
-  join(getAgentDir(), "pi-sub-config.json");
-
-const setupGuide = fileURLToPath(
-  new URL("../instructions/create-model-ladder.md", import.meta.url),
-);
-const setupHelp = `Ask an agent to follow ${setupGuide}.`;
-
-/** Native availability is a hard limit; the configured ladder, not parent scope, authorizes delegation. */
-export function availableModels(
-  ctx: Pick<ExtensionContext, "modelRegistry">,
-): AvailableModel[] {
-  return ctx.modelRegistry.getAvailable().map((model) => ({
-    provider: model.provider,
-    model: model.id,
-    thinking: getSupportedThinkingLevels(model),
-  }));
-}
-
-export function parseReference(
-  text: string,
-): Pick<Execution, "provider" | "model" | "thinking"> {
-  if (typeof text !== "string" || /\s/u.test(text))
-    throw new Error(
-      "Invalid model reference: expected provider/model:thinking without whitespace",
-    );
-  const slash = text.indexOf("/");
-  const colon = text.lastIndexOf(":");
-  if (
-    slash <= 0 ||
-    colon <= slash + 1 ||
-    !thinkingLevels.has(text.slice(colon + 1))
-  )
-    throw new Error(
-      "Invalid model reference: expected provider/model:thinking with explicit native thinking",
-    );
-  return {
-    provider: text.slice(0, slash),
-    model: text.slice(slash + 1, colon),
-    thinking: text.slice(colon + 1) as ThinkingLevel,
-  };
-}
-
-function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("Expected ladder object");
-  return value as Record<string, unknown>;
-}
-
-export function validateLadder(value: unknown): Ladder {
-  const result: Ladder = {};
-  for (const [rung, raw] of Object.entries(object(value))) {
-    if (!/^(?:[1-9]|10)$/.test(rung))
-      throw new Error(`Invalid ladder rung: ${rung}`);
-    if (typeof raw !== "string")
-      throw new Error(`Invalid model at rung ${rung}`);
-    parseReference(raw);
-    result[rung] = raw;
-  }
-  return result;
-}
-
-/** Runtime configuration is read-only; changes take effect on the next admission. */
-export function loadLadder(path: string): Ladder {
-  let source: string;
+function loadModel() {
+  const path = configPath();
+  let data: string;
   try {
-    source = readFileSync(path, "utf8");
+    data = readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
-      throw new Error(`Model ladder missing at ${path}. ${setupHelp}`, {
-        cause: error,
-      });
-    throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(
+      `Cannot read ${path}: ${String(error)}. Check the file and run /sub:model.`,
+      { cause: error },
+    );
   }
   try {
-    return validateLadder(JSON.parse(source));
+    const value: unknown = JSON.parse(data);
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("expected an object");
+    const { provider, model, thinking } = value as Record<string, unknown>;
+    const nonempty = (s: unknown): s is string =>
+      typeof s === "string" && s.trim().length > 0;
+    if (!nonempty(provider) || !nonempty(model) || !nonempty(thinking))
+      throw new Error("expected provider, model and thinking strings");
+    return { provider, model, thinking };
   } catch (error) {
     throw new Error(
-      `Invalid model ladder at ${path}: ${error instanceof Error ? error.message : String(error)}. ${setupHelp}`,
+      `Invalid model configuration in ${path}: ${String(error)}. Run /sub:model to replace it.`,
       { cause: error },
     );
   }
 }
 
-/** Validated integer rungs enumerate in ascending strength order. */
-export function availableExecutions(
-  ladder: Ladder,
-  available: readonly AvailableModel[],
-): Execution[] {
-  return Object.entries(validateLadder(ladder)).flatMap(([power, entry]) => {
-    const reference = parseReference(entry);
-    return available.some(
-      (a) =>
-        a.provider === reference.provider &&
-        a.model === reference.model &&
-        a.thinking.includes(reference.thinking),
-    )
-      ? [{ ...reference, power: Number(power) }]
-      : [];
-  });
+function saveModel(choice: ModelChoice): void {
+  const path = configPath();
+  mkdirSync(getAgentDir(), { recursive: true });
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(choice, null, 2)}\n`, {
+      mode: 0o600,
+      flag: "wx",
+    });
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
-export function selectExecution(
-  ladder: Ladder,
-  level: number,
-  available: readonly AvailableModel[],
-): Execution {
-  if (!Number.isInteger(level) || level < 1 || level > 10)
-    throw new Error("Level must be an integer from 1 to 10");
-  const execution = availableExecutions(ladder, available).find(
-    (entry) => entry.power >= level,
+export function resolveModel(ctx: ExtensionContext): ModelChoice {
+  const choice = loadModel();
+  if (!choice)
+    throw new Error(
+      "No subagent model configured. Run /sub:model to select one.",
+    );
+  const model = ctx.modelRegistry
+    .getAvailable()
+    .find((m) => m.provider === choice.provider && m.id === choice.model);
+  if (!model)
+    throw new Error(
+      `Subagent model ${choice.provider}/${choice.model} is unavailable. Check model availability or run /sub:model to select another.`,
+    );
+  const thinking = getSupportedThinkingLevels(model).find(
+    (level) => level === choice.thinking,
   );
-  if (execution) return execution;
-  throw new Error(
-    `No available ladder execution for level ${level}; check ${ladderPath()} and native model availability. ${setupHelp}`,
-  );
+  if (!thinking)
+    throw new Error(
+      `Subagent model ${choice.provider}/${choice.model} does not support thinking level ${choice.thinking}. Run /sub:model to select a supported level.`,
+    );
+  return { ...choice, thinking };
 }
 
-/** A retained execution stays usable while available and configured at or above its level. */
-export function checkRetained(
-  ladder: Ladder,
-  level: number,
-  execution: Pick<Execution, "provider" | "model" | "thinking">,
-  available: readonly AvailableModel[],
-): void {
-  const same = (entry: Pick<Execution, "provider" | "model">) =>
-    entry.provider === execution.provider && entry.model === execution.model;
-  if (
-    !available.some((a) => same(a) && a.thinking.includes(execution.thinking))
-  )
-    throw new Error(
-      "The retained execution is no longer available. Stop this subagent instead.",
+export async function configureModel(
+  args: string,
+  ctx: ExtensionCommandContext,
+): Promise<void> {
+  if (!ctx.hasUI) throw new Error("/sub:model requires an interactive UI.");
+  let current: ReturnType<typeof loadModel>;
+  try {
+    current = loadModel();
+  } catch (error) {
+    ctx.ui.notify(String(error), "warning");
+  }
+  const models = ctx.modelRegistry.getAvailable();
+  if (!models.length) {
+    ctx.ui.notify(
+      "No models available. Configure a provider and try /sub:model again.",
+      "warning",
     );
-  if (
-    !availableExecutions(ladder, available).some(
-      (entry) =>
-        entry.power >= level &&
-        same(entry) &&
-        entry.thinking === execution.thinking,
-    )
-  )
-    throw new Error(
-      "The retained execution no longer meets the task's minimum level. Stop this subagent instead.",
+    return;
+  }
+  const currentLabel = current
+    ? `${current.provider}/${current.model}:${current.thinking}`
+    : "not configured";
+  const filter = args.trim().toLowerCase();
+  const label = (m: (typeof models)[number]) => `${m.provider}/${m.id}`;
+  const currentModel = (m: (typeof models)[number]) =>
+    m.provider === current?.provider && m.id === current.model;
+  const matches = models
+    .filter((m) => label(m).toLowerCase().includes(filter))
+    .sort(
+      (a, b) =>
+        Number(currentModel(b)) - Number(currentModel(a)) ||
+        label(a).localeCompare(label(b)),
     );
+  if (!matches.length) {
+    ctx.ui.notify(`No available models match "${args.trim()}".`, "info");
+    return;
+  }
+  const labels = matches.map(label);
+  const selected = await ctx.ui.select(
+    `Subagent model (current: ${currentLabel})`,
+    labels,
+  );
+  if (selected === undefined) return;
+  const model = matches[labels.indexOf(selected)];
+  if (!model)
+    throw new Error(
+      "Selected model is no longer available. Run /sub:model again.",
+    );
+  const levels = getSupportedThinkingLevels(model);
+  if (!levels.length) {
+    ctx.ui.notify(`No supported thinking levels for ${selected}.`, "warning");
+    return;
+  }
+  if (currentModel(model))
+    levels.sort(
+      (a, b) =>
+        Number(b === current?.thinking) - Number(a === current?.thinking),
+    );
+  const selectedThinking =
+    levels.length === 1
+      ? levels[0]
+      : await ctx.ui.select(`Thinking for ${selected}`, levels);
+  if (selectedThinking === undefined) return;
+  const thinking = levels.find((level) => level === selectedThinking);
+  if (!thinking)
+    throw new Error(
+      "Selected thinking level is not supported. Run /sub:model again.",
+    );
+  const choice = {
+    provider: model.provider,
+    model: model.id,
+    thinking,
+  };
+  saveModel(choice);
+  ctx.ui.notify(`Subagent model: ${selected}:${thinking}`, "info");
 }
