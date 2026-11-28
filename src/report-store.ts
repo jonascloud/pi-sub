@@ -19,46 +19,82 @@ export interface ReportRef {
   file?: string;
 }
 
-type Entry =
-  { bytes: number; buffer: Buffer } | { bytes: number; file: string };
+type Buffered = { bytes: number; buffer: Buffer; pending: boolean };
+type Entry = Buffered | { bytes: number; file: string; displaced?: true };
 
 export class ReportStore {
   private readonly entries = new Map<string, Entry>();
+  // Displaced reports outlive their FIFO slot only through the first handoff.
+  private readonly released = new Map<string, string>();
   private memoryBytes = 0;
   private directory?: string;
   private disposed = false;
 
-  /** An envelope must not evict the reports it hands off. No lasting pins. */
-  put(text: string, references?: ReadonlySet<string>): ReportRef {
+  private spill(id: string, buffer: Buffer): string {
+    this.directory ??= mkdtempSync(join(tmpdir(), "pi-sub-reports-"));
+    const file = join(this.directory, id);
+    try {
+      writeFileSync(file, buffer, { mode: 0o600, flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST")
+        rmSync(file, { force: true });
+      throw error;
+    }
+    return file;
+  }
+
+  /** End first-handoff protection, without invalidating the reference just returned. */
+  release(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    if ("buffer" in entry) entry.pending = false;
+    else if (entry.displaced) this.released.set(id, entry.file);
+  }
+
+  put(
+    text: string,
+    {
+      pending = false,
+      references,
+    }: {
+      pending?: boolean;
+      references?: ReadonlySet<string>;
+    } = {},
+  ): ReportRef {
     if (this.disposed) throw new Error("Report store disposed");
+    for (const [oldId, file] of this.released) {
+      if (references?.has(oldId)) continue;
+      rmSync(file, { force: true });
+      this.entries.delete(oldId);
+      this.released.delete(oldId);
+    }
     const buffer = Buffer.from(text, "utf8");
     const bytes = buffer.length;
     const id = `report-${randomUUID()}`;
     let excess = this.memoryBytes + bytes - REPORT_CACHE_BYTES;
-    const victims: string[] = [];
+    const victims: [string, Buffered][] = [];
     if (bytes <= REPORT_CACHE_BYTES && excess > 0) {
       for (const [oldId, entry] of this.entries) {
         if (!("buffer" in entry)) continue;
         if (references?.has(oldId)) break; // Spill instead of breaking FIFO.
-        victims.push(oldId);
+        victims.push([oldId, entry]);
         excess -= entry.bytes;
         if (excess <= 0) break;
       }
     }
     if (excess > 0) {
-      this.directory ??= mkdtempSync(join(tmpdir(), "pi-sub-reports-"));
-      const file = join(this.directory, id);
-      // Publish only after the write succeeds. The private directory also
-      // owns any partial file left by a failed write until teardown.
-      writeFileSync(file, buffer, { mode: 0o600, flag: "wx" });
+      const file = this.spill(id, buffer);
       this.entries.set(id, { bytes, file });
       return { id, bytes, file };
     }
-    for (const oldId of victims) {
-      this.memoryBytes -= this.entries.get(oldId)!.bytes;
-      this.entries.delete(oldId);
+    for (const [oldId, entry] of victims) {
+      if (entry.pending) {
+        const file = this.spill(oldId, entry.buffer);
+        this.entries.set(oldId, { bytes: entry.bytes, file, displaced: true });
+      } else this.entries.delete(oldId);
+      this.memoryBytes -= entry.bytes;
     }
-    this.entries.set(id, { bytes, buffer });
+    this.entries.set(id, { bytes, buffer, pending });
     this.memoryBytes += bytes;
     return { id, bytes };
   }
@@ -118,6 +154,7 @@ export class ReportStore {
     if (this.directory)
       rmSync(this.directory, { recursive: true, force: true });
     this.entries.clear();
+    this.released.clear();
     this.memoryBytes = 0;
     this.disposed = true;
   }

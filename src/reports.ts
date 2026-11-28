@@ -40,7 +40,9 @@ function snapshot(task: TaskView) {
 }
 
 export function captureReport(task: TaskView, store: ReportStore) {
-  const report = store.put(JSON.stringify(snapshot(task), null, 2));
+  const report = store.put(JSON.stringify(snapshot(task), null, 2), {
+    pending: true,
+  });
   const { response, error } = task;
   if (report.bytes <= INLINE_BYTES) return { response, error, report };
   return {
@@ -91,7 +93,7 @@ function envelope(
   const references = new Set(
     tasks.flatMap((task) => (task.report ? [task.report.id] : [])),
   );
-  const report = store.put(text, references);
+  const report = store.put(text, { references });
   return { content: JSON.stringify({ summary, report }), report };
 }
 

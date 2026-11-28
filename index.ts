@@ -79,7 +79,7 @@ export default function piSub(pi: ExtensionAPI): void {
       .filter((task) => isSettled(task.status) && !task.delivered);
     if (!tasks.length) return;
     hand(replyBatch(tasks, coordinator.reports));
-    for (const task of tasks) coordinator.markDelivered(task.id);
+    for (const task of tasks) coordinator.markDelivered(task);
   };
   /** An idle parent is woken once per event-loop turn, however many replies arrived in it. */
   const scheduleReplies = () => {
@@ -103,7 +103,7 @@ export default function piSub(pi: ExtensionAPI): void {
   };
   const respond = (value: TaskView | TaskView[]) => {
     const result = toolResult(value, coordinator.reports);
-    for (const task of [value].flat()) coordinator.markDelivered(task.id);
+    for (const task of [value].flat()) coordinator.markDelivered(task);
     return charged(result);
   };
   const failed = (error: unknown) =>
@@ -255,6 +255,7 @@ export default function piSub(pi: ExtensionAPI): void {
         pi.sendMessage(stoppedNotice(stopped, coordinator.reports), {
           triggerTurn: false,
         });
+        for (const task of stopped) coordinator.markDelivered(task);
       } catch (error) {
         notify(reason(error), "error");
       }

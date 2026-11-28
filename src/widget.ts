@@ -3,7 +3,12 @@ import type {
   Theme,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { Coordinator, Summary, TaskView } from "./coordinator.ts";
+import {
+  isSettled,
+  type Coordinator,
+  type Summary,
+  type TaskView,
+} from "./coordinator.ts";
 import { oneLine } from "./reports.ts";
 
 const maxRows = 8;
@@ -47,7 +52,9 @@ export function renderWidget(
 ): string[] {
   width = Math.floor(width);
   if (width < 1 || (!tasks.length && !summary.inputTokens)) return [];
-  const open = tasks.filter((task) => !task.delivered);
+  const open = tasks.filter(
+    (task) => !task.delivered || !isSettled(task.status),
+  );
   const shown =
     open.length > maxRows
       ? open

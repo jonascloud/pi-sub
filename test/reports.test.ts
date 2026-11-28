@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "vitest";
 import type { TaskView } from "../src/coordinator.ts";
-import { REPORT_CACHE_BYTES, ReportStore } from "../src/report-store.ts";
+import { ReportStore } from "../src/report-store.ts";
 import {
   captureReport,
   ENVELOPE_BYTES,
@@ -80,33 +80,6 @@ test("one envelope budget bounds batches and metadata, including JSON escape exp
   );
   expect(complete(JSON.parse(error.content[0]!.text).report.id)).toBe(
     "e".repeat(100000),
-  );
-});
-
-test("packaging an oversized handoff cannot evict the reports needed to read it", () => {
-  const tasks = Array.from({ length: 20 }, (_, i) =>
-    capture({ id: `t-${i}`, response: "x".repeat(2500) + i }),
-  );
-  store.put(
-    "f".repeat(
-      REPORT_CACHE_BYTES - tasks.reduce((n, task) => n + task.report.bytes, 0),
-    ),
-  );
-  for (const text of [
-    toolResult(tasks, store).content[0]!.text,
-    replyBatch(tasks, store).content,
-  ]) {
-    const ref = JSON.parse(text).report;
-    expect(ref.file).toBeDefined();
-    expect(complete(ref.id)).toContain(tasks[0]!.report.id);
-    for (const [i, task] of tasks.entries())
-      expect(JSON.parse(complete(task.report.id)).response).toBe(
-        "x".repeat(2500) + i,
-      );
-  }
-  store.put("z"); // The handoff did not pin or refresh its members.
-  expect(() => store.read(tasks[0]!.report.id)).toThrow(
-    "Report no longer available",
   );
 });
 

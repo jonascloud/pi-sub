@@ -53,7 +53,7 @@ function rows(lines: () => Line[], theme: Theme, pad: number): Component {
       const room = Math.floor(width) - padding.length * 2;
       if (room < 1) return [];
       return lines().map(({ text, style }) => {
-        const line = truncateToWidth(text, room);
+        const line = truncateToWidth(oneLine(text, 4096), room);
         return (
           padding +
           (style === "title"
@@ -87,9 +87,11 @@ function summary(task: TaskDetails, replied: boolean): Line[] {
       text: `${labels[task.status] ?? "Task"} · ${task.description || task.id.slice(0, 8)}`,
       style: "title",
     },
-    ...(task.error ? [{ text: task.error, style: "error" as const }] : []),
+    ...(typeof task.error === "string" && task.error
+      ? [{ text: task.error, style: "error" as const }]
+      : []),
     // A task at work may still hold its previous execution's text.
-    ...(replied && !working && task.preview
+    ...(replied && !working && typeof task.preview === "string" && task.preview
       ? [{ text: task.preview, style: "muted" as const }]
       : []),
     ...(task.unsent && task.status !== "queued" && task.status !== "active"

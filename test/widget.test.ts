@@ -30,6 +30,9 @@ const render = (tasks: TaskView[], width = 80, inputTokens = 12345) =>
 test("delivered work is folded away while outstanding replies remain visible", () => {
   const text = render([
     task({ status: "ready", response: "Important answer" }),
+    ...(["queued", "paused", "active"] as const).map((status) =>
+      task({ status, description: `${status} continuation`, delivered: true }),
+    ),
     task({
       status: "ready",
       description: "Already delivered",
@@ -37,6 +40,8 @@ test("delivered work is folded away while outstanding replies remain visible", (
     }),
   ]).join("\n");
   expect(text).toContain("Important answer");
+  for (const status of ["queued", "paused", "active"])
+    expect(text).toContain(`${status} continuation`);
   expect(text).not.toContain("Already delivered");
   expect(text).toContain("1 delivered");
 });

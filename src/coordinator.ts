@@ -226,6 +226,7 @@ export class Coordinator {
         t.activity = "";
         t.response = "";
         t.error = undefined;
+        if (t.report) this.reports.release(t.report.id); // Superseded without a handoff.
         t.report = undefined;
         t.delivered = false;
         this.status(t, "active");
@@ -392,9 +393,17 @@ export class Coordinator {
     this.remove(t);
     return this.view(t, "accepted");
   }
-  markDelivered(id: string): void {
-    const t = this.tasks.get(id);
-    if (!t || !isSettled(t.status) || t.delivered) return;
+  markDelivered(view: TaskView): void {
+    if (view.report) this.reports.release(view.report.id);
+    const t = this.tasks.get(view.id);
+    if (
+      !t ||
+      !isSettled(view.status) ||
+      !isSettled(t.status) ||
+      t.delivered ||
+      t.report?.id !== view.report?.id
+    )
+      return;
     t.delivered = true;
     this.emit();
   }

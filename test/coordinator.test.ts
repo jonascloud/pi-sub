@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Coordinator } from "../src/coordinator.ts";
+import { REPORT_CACHE_BYTES } from "../src/report-store.ts";
+import { toolResult } from "../src/reports.ts";
 import type {
   Worker,
   WorkerEvent,
@@ -195,6 +197,44 @@ describe("synchronous races", () => {
     await c.stop(first);
     await c.dispose();
   });
+});
+
+it("keeps every report readable through its first handoff, even after FIFO displacement or task removal", async () => {
+  const count = 20;
+  const { c, workers, start } = setup(count);
+  try {
+    const tasks = await Promise.all(
+      Array.from({ length: count }, (_, i) => {
+        const id = start();
+        workers[i]!.close({ text: "x".repeat(2500) + i });
+        return c.wait(id);
+      }),
+    );
+    const store = c.reports;
+    store.put(
+      "f".repeat(
+        REPORT_CACHE_BYTES - tasks.reduce((n, t) => n + t.report!.bytes, 0),
+      ),
+    );
+    store.put("z"); // FIFO displaces the oldest report before anything has been delivered.
+    tasks[0] = c.accept(tasks[0]!.id);
+    const result = toolResult(tasks, store);
+    for (const task of tasks) c.markDelivered(task);
+    const batch = JSON.parse(result.content[0]!.text).report;
+    expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
+    expect(store.read(batch.id).text).toContain(tasks[0]!.report!.id);
+    for (const [i, task] of tasks.entries())
+      expect(JSON.parse(store.read(task.report!.id).text).response).toBe(
+        "x".repeat(2500) + i,
+      );
+
+    store.put("z");
+    expect(() => store.read(tasks[0]!.report!.id)).toThrow(
+      /no longer available/,
+    );
+  } finally {
+    await c.dispose();
+  }
 });
 
 describe("usage", () => {

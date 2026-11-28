@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "vitest";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Coordinator } from "../src/coordinator.ts";
@@ -38,36 +38,52 @@ async function setup() {
   };
   return { make, dir, options };
 }
-test("native continuation refuses a deleted journal and keeps prior task usage", async () => {
-  const { options } = await setup();
-  const coordinator = new Coordinator();
-  try {
-    const id = coordinator.start({
-      prompt: "Keep this original instruction.",
-      description: "journal integrity",
-      worker: options,
-    });
-    const first = await coordinator.wait(id, undefined, 15000);
-    await rm(first.sessionFile);
-    await coordinator.message(
-      id,
-      "Continue without losing the original instruction.",
-    );
-    expect(await coordinator.wait(id, undefined, 15000)).toMatchObject({
-      status: "failed",
-      tokens: first.tokens,
-      unsent: 1,
-    });
-    await expect(coordinator.message(id, "Again.")).rejects.toThrow(
-      "session is lost",
-    );
-    await expect(readFile(first.sessionFile)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  } finally {
-    await coordinator.dispose();
-  }
-}, 20000);
+test.each(["missing", "empty", "truncated"])(
+  "native continuation refuses a %s journal and keeps prior task usage",
+  async (damage) => {
+    const { options, dir } = await setup();
+    const marker = join(dir, "called");
+    const coordinator = new Coordinator();
+    try {
+      const id = coordinator.start({
+        prompt: "Keep this original instruction.",
+        description: "journal integrity",
+        worker: {
+          ...options,
+          env: { ...options.env, WORKER_TEST_CHILD_MARKER: marker },
+        },
+      });
+      const first = await coordinator.wait(id, undefined, 15000);
+      expect(first.status).toBe("ready");
+      expect(first.tokens).toBeGreaterThan(0);
+      const calls = await readFile(marker, "utf8");
+      const contents = damage === "empty" ? "" : '{"type":"session"';
+      if (damage === "missing") await rm(first.sessionFile);
+      else await writeFile(first.sessionFile, contents);
+      await coordinator.message(
+        id,
+        "Continue without losing the original instruction.",
+      );
+      expect(await coordinator.wait(id, undefined, 15000)).toMatchObject({
+        status: "failed",
+        tokens: first.tokens,
+        unsent: 1,
+      });
+      await expect(coordinator.message(id, "Again.")).rejects.toThrow(
+        "session is lost",
+      );
+      expect(await readFile(marker, "utf8")).toBe(calls);
+      if (damage === "missing")
+        await expect(readFile(first.sessionFile)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      else expect(await readFile(first.sessionFile, "utf8")).toBe(contents);
+    } finally {
+      await coordinator.dispose();
+    }
+  },
+  20000,
+);
 
 test("a crashed native child continues on its session once its failure is answered", async () => {
   const { options, dir } = await setup();
@@ -89,6 +105,8 @@ test("a crashed native child continues on its session once its failure is answer
       delivered: false,
     });
 
+    // A partial final write does not invalidate an intact session header or earlier entries.
+    await appendFile(failed.sessionFile, '{"type":"message"');
     await coordinator.message(id, "Continue.");
     const resumed = await coordinator.wait(id, undefined, 15000);
     expect(resumed).toMatchObject({

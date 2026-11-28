@@ -30,9 +30,9 @@ export interface WorkerReport {
   interrupted: boolean;
   /** The session gained a user message, so the input need not be sent again. */
   inputPersisted: boolean;
-  /** A session file exists: the next execution continues it. */
+  /** A readable session header exists: the next execution continues it. */
   saved: boolean;
-  /** A session that existed is gone: nothing can continue it. */
+  /** A session that existed is gone or truncated: nothing can continue it. */
   sessionLost: boolean;
 }
 export interface Worker {
@@ -102,7 +102,7 @@ export function createWorker(
     try {
       const before = await readSession(sessionFile);
       if (continues && !before) {
-        fail("Native session file is missing");
+        fail("Native session file is missing or truncated");
         return report(before, undefined, true);
       }
       const known = new Set(before?.map((entry) => entry.id));
@@ -214,7 +214,7 @@ export function createWorker(
       const after = await readSession(sessionFile);
       // An interrupted first start may not have saved anything yet.
       if (!after && (before || !stopRequested))
-        fail("Native session file is missing");
+        fail("Native session file is missing or truncated");
       return report(after, known, !!before && !after);
     } catch (cause) {
       fail(cause instanceof Error ? cause.message : String(cause));
@@ -251,7 +251,12 @@ async function readSession(file: string): Promise<SessionEntry[] | undefined> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return parseSessionEntries(contents).filter(
+  const entries = parseSessionEntries(contents);
+  // Native Pi initializes an empty file as a fresh session. Never do that for
+  // a continuation whose header has disappeared, even if the path still exists.
+  if (entries[0]?.type !== "session" || typeof entries[0].id !== "string")
+    return undefined;
+  return entries.filter(
     (entry): entry is SessionEntry =>
       entry.type !== "session" && typeof entry.id === "string",
   );
