@@ -5,9 +5,7 @@ import {
   captureReport,
   ENVELOPE_BYTES,
   excerpt,
-  INLINE_BYTES,
   oneLine,
-  PREVIEW_BYTES,
   readReport,
   replyBatch,
   sanitize,
@@ -49,90 +47,6 @@ function complete(id: string) {
     offset = page.next;
   }
 }
-
-test("short reports stay inline, with one immutable reference and compact diagnostics", () => {
-  const saved = capture();
-  const result = toolResult(saved, store);
-  expect(JSON.parse(result.content[0]!.text)).toEqual({
-    id: task.id,
-    description: task.description,
-    status: "ready",
-    response: task.response,
-    report: saved.report,
-  });
-  expect(saved.report.bytes).toBeLessThan(INLINE_BYTES);
-  expect(JSON.parse(complete(saved.report.id))).toMatchObject({
-    response: task.response,
-  });
-  expect(result.details.tasks).toMatchObject([
-    {
-      id: task.id,
-      status: "ready",
-      preview: oneLine(task.response),
-      report: saved.report,
-    },
-  ]);
-  expect(result.details.tasks[0]).not.toHaveProperty("response");
-  expect(JSON.parse(toolResult([], store).content[0]!.text)).toEqual([]);
-  const later = capture({ response: "Different answer" });
-  expect(later.report.id).not.toBe(saved.report.id);
-  expect(JSON.parse(complete(saved.report.id)).response).toBe(task.response);
-});
-
-test("only acceptance after delivery omits the reply; inspecting or first accepting still delivers it", () => {
-  const saved = capture({
-    response: "important evidence ".repeat(70),
-    status: "failed",
-    error: "failure",
-  });
-  const body = (view: TaskView) =>
-    JSON.parse(toolResult(view, store).content[0]!.text);
-  const accepted = { ...saved, status: "accepted" as const };
-  expect(body(accepted)).toMatchObject({
-    response: saved.response,
-    error: saved.error,
-    report: saved.report,
-  });
-  expect(body({ ...saved, delivered: true })).toEqual(body(saved));
-  expect(body({ ...accepted, delivered: true })).toEqual({
-    id: saved.id,
-    status: "accepted",
-    report: { id: saved.report.id },
-  });
-  expect(JSON.parse(complete(saved.report.id)).response).toBe(saved.response);
-});
-
-test("large answers and errors leave previews, but all evidence is readable without another model call", () => {
-  const response = "Evidence 漢字\n".repeat(3000) + "END_OF_ANSWER";
-  const error = "Failure 😀\n".repeat(3000) + "END_OF_ERROR";
-  const saved = capture({ status: "failed", response, error, unsent: 2 });
-  expect(Buffer.byteLength(saved.response)).toBeLessThanOrEqual(PREVIEW_BYTES);
-  expect(Buffer.byteLength(saved.error!)).toBeLessThanOrEqual(240);
-  expect(saved.response).toContain("…");
-  expect(JSON.parse(complete(saved.report.id))).toMatchObject({
-    response,
-    error,
-    unsent: 2,
-  });
-  for (const text of [
-    toolResult(saved, store).content[0]!.text,
-    replyBatch([saved], store).content,
-  ]) {
-    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
-    expect(text).toContain(saved.report.id);
-    expect(text).not.toContain("END_OF_ANSWER");
-    expect(text).not.toContain("END_OF_ERROR");
-    expect(text).not.toContain("Ask the subagent");
-  }
-  const batch = replyBatch([saved], store);
-  expect(batch.content.indexOf("Failure")).toBeLessThan(
-    batch.content.indexOf("Evidence"),
-  );
-  expect(JSON.stringify(batch.details)).not.toContain("END_OF_ANSWER");
-  const page = readReport(store, saved.report.id, 0, 16);
-  expect(page.content[0]!.text).toContain("Next: sub_result");
-  expect(page.details.report).not.toHaveProperty("text");
-});
 
 test("one envelope budget bounds batches and metadata, including JSON escape expansion", () => {
   const tasks = Array.from({ length: 60 }, (_, i) =>

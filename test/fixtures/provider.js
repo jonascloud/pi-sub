@@ -4,12 +4,10 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
 } from "@earendil-works/pi-ai";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const child = process.env.PI_SUB_CHILD === "1";
-const large = child && process.env.WORKER_TEST_LARGE_CHILD;
 const call = (...tools) =>
   fauxAssistantMessage(tools, { stopReason: "toolUse" });
 const task = (prompt = "Return a test response.", description = "Test task") =>
@@ -31,25 +29,14 @@ function reply({ messages }) {
     ).id;
 
   if (child) {
-    if (prompt === "integration:child-error")
+    if (prompt === "integration:large-error")
       throw new Error(
-        "fatal synthetic failure" +
-          (large
-            ? "\n" +
-              "Failure evidence 漢字\n".repeat(4000) +
-              "END_OF_FAILURE_REPORT"
-            : ""),
+        "failure evidence ".repeat(500) + "END_OF_FAILURE_REPORT",
       );
     if (prompt === "integration:permission")
       return last
         ? fauxAssistantMessage("Permission denied")
         : call(fauxToolCall("protected_action", {}));
-    if (large)
-      return fauxAssistantMessage(
-        "Large report\n" +
-          "Evidence line 漢字\n".repeat(4000) +
-          "END_OF_LARGE_REPORT",
-      );
   } else if (prompt.startsWith("integration:")) {
     const [, scenario, arg, offset] = prompt.split(":");
     if (!last) {
@@ -73,10 +60,6 @@ function reply({ messages }) {
           );
         case "inspect":
           return call(fauxToolCall("sub_result", { id: taskId() }));
-        case "continue":
-          return call(
-            fauxToolCall("sub_control", { id: taskId(), action: "continue" }),
-          );
         case "refine-task":
           return call(
             fauxToolCall("sub_message", {
@@ -94,21 +77,17 @@ function reply({ messages }) {
             }),
           );
         case "failure":
-          return call(task("integration:child-error"));
+          return call(task("integration:large-error"));
         case "delegate":
         case "read-via-wait":
-        case "notify":
-        case "probe":
-        case "pause":
-        case "retry":
+        case "start":
           return call(task());
         default:
           throw new Error(`Unknown test scenario: ${scenario}`);
       }
     }
     if (last.toolName === "sub_task") {
-      if (scenario === "retry") throw new Error("429 rate limit test");
-      if (scenario === "delegate" || scenario === "read-via-wait")
+      if (["delegate", "read-via-wait", "failure"].includes(scenario))
         return call(
           fauxToolCall("sub_result", {
             id: taskId(),
@@ -123,33 +102,22 @@ function reply({ messages }) {
 }
 
 async function respond(context, { signal } = {}) {
-  if (child && process.env.WORKER_TEST_SLOW_CHILD) {
-    if (process.env.WORKER_TEST_CHILD_MARKER)
-      writeFileSync(process.env.WORKER_TEST_CHILD_MARKER, "running");
-    try {
-      await delay(10000, undefined, { signal });
-    } catch (error) {
-      if (!signal?.aborted) throw error;
-      return fauxAssistantMessage(""); // Faux emits the native abort event.
-    }
-  }
+  if (child && process.env.WORKER_TEST_CHILD_MARKER)
+    appendFileSync(process.env.WORKER_TEST_CHILD_MARKER, process.pid + "\n");
+  if (child && process.env.WORKER_TEST_GATE)
+    while (!existsSync("release-child")) await delay(20, undefined, { signal });
   const crashed = process.env.WORKER_TEST_CRASH_ONCE;
   if (crashed && !existsSync(crashed)) {
     writeFileSync(crashed, "crashed");
     process.exit(42);
   }
-  if (
-    process.env.WORKER_TEST_CRASH_AFTER_RESPONSE &&
-    context.messages.some((m) => m.role === "assistant")
-  )
-    process.exit(42);
   return reply(context);
 }
 
 export default function (pi) {
   const faux = createFauxCore({
     provider: "worker-test",
-    models: (process.env.WORKER_TEST_TWO_MODELS
+    models: (process.env.WORKER_TEST_MODEL_TRACE
       ? ["fake", "other"]
       : ["fake"]
     ).map((id) => ({ id, reasoning: true })),
@@ -162,21 +130,13 @@ export default function (pi) {
     api: faux.api,
     models: faux.models,
     streamSimple(model, context, options) {
+      if (child && process.env.WORKER_TEST_MODEL_TRACE)
+        appendFileSync(
+          "model-requests",
+          `${model.provider}/${model.id}:${options?.reasoning ?? "off"}\n`,
+        );
       faux.appendResponses([respond]);
       return faux.streamSimple(model, context, options);
     },
-  });
-  if (child && process.env.WORKER_TEST_CHILD_PIDS)
-    pi.on("session_start", (_event, ctx) => {
-      const directory = join(ctx.cwd, "child-pids");
-      mkdirSync(directory, { recursive: true });
-      writeFileSync(
-        join(directory, basename(ctx.sessionManager.getSessionFile())),
-        String(process.pid),
-      );
-    });
-  pi.registerCommand("dialog", {
-    description: "test",
-    handler: (_args, ctx) => ctx.ui.confirm("test", "test"),
   });
 }

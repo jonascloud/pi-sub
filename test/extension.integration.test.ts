@@ -1,16 +1,14 @@
-import { expect, test } from "vitest";
-import { assistantTokens } from "./fixtures/journal.ts";
+import { expect, onTestFinished, test, vi } from "vitest";
 import {
   access,
-  mkdtemp,
   mkdir,
+  mkdtemp,
   readFile,
-  readdir,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   RpcClient,
   getPackageDir,
@@ -18,58 +16,29 @@ import {
   type RpcExtensionUIRequest,
   type RpcExtensionUIResponse,
 } from "@earendil-works/pi-coding-agent";
+import { assistantTokens } from "./fixtures/journal.ts";
 
-async function eventually<T>(
-  read: () => Promise<T>,
-  timeout = 15000,
-): Promise<T> {
-  const deadline = Date.now() + timeout;
-  let last: unknown;
-  do {
-    try {
-      return await read();
-    } catch (error) {
-      last = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 30));
-  } while (Date.now() < deadline);
-  throw last;
-}
-async function host(
-  env: Record<string, string> = {},
-  options: { selection?: unknown } = {},
-) {
+// Real parent and child Pi processes. Only the provider is scripted.
+async function host({
+  configured = true,
+  trusted = true,
+  env = {},
+}: {
+  configured?: boolean;
+  trusted?: boolean;
+  env?: Record<string, string>;
+} = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-sub-extension-"));
   const agentDir = join(cwd, "agent");
-  await mkdir(agentDir, { recursive: true });
-  await writeFile(
-    join(agentDir, "settings.json"),
-    JSON.stringify({
-      extensions: [resolve("test/fixtures/provider.js"), resolve("index.ts")],
-      enabledModels: ["worker-test/fake"],
-      retry: {
-        enabled: true,
-        maxRetries: 2,
-        baseDelayMs: 10000,
-        maxDelayMs: 10000,
-      },
-    }),
-  );
-  const selection = Object.hasOwn(options, "selection")
-    ? options.selection
-    : { provider: "worker-test", model: "fake", thinking: "off" };
-  if (selection !== undefined)
-    await writeFile(
-      join(agentDir, "pi-sub-model.json"),
-      JSON.stringify(selection),
-    );
-  const marker = join(cwd, "child-started");
+  const config = join(agentDir, "pi-sub-model.json");
+  const marker = join(cwd, "child-called");
+  const gate = join(cwd, "release-child");
   const client = new RpcClient({
     cliPath: join(getPackageDir(), "dist/cli.js"),
     cwd,
     provider: "worker-test",
     model: "fake",
-    args: ["--thinking", "off", "--approve"],
+    args: ["--thinking", "off", trusted ? "--approve" : "--no-approve"],
     env: {
       PI_CODING_AGENT_DIR: agentDir,
       PI_SUB_CHILD: "",
@@ -77,521 +46,279 @@ async function host(
       ...env,
     },
   });
-  const dispose = async () => {
-    await client.stop();
-    await rm(cwd, { recursive: true, force: true });
+  onTestFinished(async () => {
+    try {
+      await client.stop();
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+  await mkdir(agentDir);
+  await writeFile(
+    join(agentDir, "settings.json"),
+    JSON.stringify({
+      extensions: [resolve("test/fixtures/provider.js"), resolve("index.ts")],
+      enabledModels: ["worker-test/fake"],
+    }),
+  );
+  if (configured)
+    await writeFile(
+      config,
+      JSON.stringify({
+        provider: "worker-test",
+        model: "fake",
+        thinking: "off",
+      }),
+    );
+  await client.start();
+  const ask = (scenario: string) =>
+    client.promptAndWait(`integration:${scenario}`, undefined, 15000);
+  const lastTool = async (name: string) => {
+    const m = (await client.getMessages()).findLast(
+      (m) => m.role === "toolResult" && m.toolName === name,
+    );
+    if (m?.role !== "toolResult") throw Error(`Missing ${name} result`);
+    return m;
   };
-  try {
-    await client.start();
-    await client.getState();
-    expect(
-      (await client.getCommands())
-        .filter((command) => command.name.startsWith("sub:"))
-        .map((command) => command.name)
-        .sort(),
-    ).toEqual(["sub:continue", "sub:model", "sub:pause", "sub:stop"]);
-    return { client, marker, dispose, cwd, agentDir };
-  } catch (error) {
-    await dispose();
-    throw error;
-  }
+  const result = async () => {
+    const m = await lastTool("sub_result");
+    expect(m.isError).toBe(false);
+    return JSON.parse(m.content.find((p) => p.type === "text")!.text);
+  };
+  const journal = async () =>
+    (
+      (await lastTool("sub_task")).details as {
+        tasks: { sessionFile: string }[];
+      }
+    ).tasks[0]!.sessionFile;
+  const replies = async () =>
+    (await client.getMessages()).filter(
+      (m) => m.role === "custom" && m.customType === "pi-sub:response",
+    );
+  const pid = () =>
+    vi.waitFor(async () => {
+      const n = Number(await readFile(marker, "utf8"));
+      expect(n).toBeGreaterThan(0);
+      return n;
+    }, 10000);
+  return {
+    client,
+    cwd,
+    config,
+    marker,
+    release: () => writeFile(gate, ""),
+    ask,
+    lastTool,
+    result,
+    journal,
+    replies,
+    pid,
+  };
 }
 function nextEvent(
   client: RpcClient,
-  matches: (event: JsonAgentSessionEvent) => boolean,
+  matches: (e: JsonAgentSessionEvent) => boolean,
 ) {
-  const result = Promise.withResolvers<void>();
-  const timer = setTimeout(
-    () => result.reject(new Error("Expected native event did not arrive")),
-    15000,
-  );
-  const unsubscribe = client.onEvent((event) => {
-    if (matches(event)) result.resolve();
-  });
-  void result.promise.catch(() => {});
-  return {
-    promise: result.promise,
-    dispose: () => {
-      clearTimeout(timer);
-      unsubscribe();
-    },
-  };
-}
-async function latestResult(client: RpcClient) {
-  const result = (await client.getMessages()).findLast(
-    (message) =>
-      message.role === "toolResult" && message.toolName === "sub_result",
-  );
-  if (!result || result.role !== "toolResult")
-    throw new Error("Missing sub_result");
-  expect(result.isError).toBe(false);
-  return JSON.parse(
-    result.content.find((part) => part.type === "text")!.text,
-  ) as {
-    id: string;
-    status: string;
-    response: string;
-    error?: string;
-    report?: { id: string; bytes: number; file?: string };
-  };
-}
-function details(message: { details?: unknown }) {
-  return (
-    message.details as {
-      tasks: { id: string; sessionFile: string; execution: string }[];
-    }
-  ).tasks[0]!;
-}
-test("cached reports survive continuation and acceptance, but not runtime replacement", async () => {
-  const { client, cwd, dispose } = await host({ WORKER_TEST_LARGE_CHILD: "1" });
-  try {
-    await client.promptAndWait("integration:read-via-wait", undefined, 20000);
-    const first = await latestResult(client);
-    expect(first).toMatchObject({
-      status: "ready",
-      report: { id: expect.any(String), bytes: expect.any(Number) },
-    });
-    expect(first.report!.file).toBeUndefined();
-    expect(Buffer.byteLength(first.response)).toBeLessThanOrEqual(512);
-    const taskMessage = (await client.getMessages()).findLast(
-      (m) => m.role === "toolResult" && m.toolName === "sub_task",
-    );
-    if (!taskMessage || taskMessage.role !== "toolResult")
-      throw Error("Missing task");
-    // The waiting tool already delivered this report: no extra notification turn.
-    const messages = await client.getMessages();
-    expect(messages.filter((m) => m.role === "assistant")).toHaveLength(3);
-    expect(
-      messages.some(
-        (m) => m.role === "custom" && m.customType === "pi-sub:response",
-      ),
-    ).toBe(false);
-    const journal = details(taskMessage).sessionFile;
-    expect(basename(journal)).toBe(`${first.id}.jsonl`);
-    expect(dirname(journal)).not.toBe(cwd);
-
-    await client.promptAndWait("integration:refine-task", undefined, 20000);
-    await client.promptAndWait("integration:accept", undefined, 20000);
-    const accepted = await latestResult(client);
-    expect(accepted.status).toBe("accepted");
-    expect(accepted.report!.id).not.toBe(first.report!.id);
-
-    let offset = 0;
-    let pages = "";
-    do {
-      await client.promptAndWait(
-        `integration:report:${first.report!.id}:${offset}`,
-        undefined,
-        20000,
-      );
-      const result = (await client.getMessages()).findLast(
-        (m) => m.role === "toolResult" && m.toolName === "sub_result",
-      );
-      if (!result || result.role !== "toolResult")
-        throw Error("Missing report page");
-      expect(result.isError).toBe(false);
-      const page = (
-        result.details as {
-          report: {
-            id: string;
-            bytes: number;
-            offset: number;
-            next?: number;
-            text?: string;
-          };
-        }
-      ).report;
-      expect(page).toMatchObject({
-        id: first.report!.id,
-        bytes: first.report!.bytes,
-        offset,
-      });
-      expect(page).not.toHaveProperty("text");
-      const text = result.content.find((part) => part.type === "text")!.text;
-      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(8192);
-      pages += text;
-      if (page.next === undefined) break;
-      expect(page.next).toBeGreaterThan(offset);
-      offset = page.next;
-    } while (true);
-    expect(pages).toContain("Evidence line 漢字");
-    expect(pages).toContain("END_OF_LARGE_REPORT");
-    await client.newSession();
-    await expect(access(dirname(journal))).rejects.toThrow();
-    await client.promptAndWait(
-      `integration:report:${first.report!.id}:0`,
-      undefined,
-      20000,
-    );
-    const stale = (await client.getMessages()).findLast(
-      (m) => m.role === "toolResult" && m.toolName === "sub_result",
-    );
-    expect(stale).toMatchObject({ isError: true });
-  } finally {
-    await dispose();
-  }
-}, 90000);
-
-test("concurrent replies share the parent's naturally required next turn", async () => {
-  const { client, cwd, dispose } = await host({ WORKER_TEST_CHILD_PIDS: "1" });
-  const settled = nextEvent(client, (e) => e.type === "agent_settled");
-  try {
-    await client.prompt("integration:batch");
-    // The parent tool remains busy until both children have exited.
-    await eventually(async () => {
-      const files = await readdir(join(cwd, "child-pids"));
-      expect(files).toHaveLength(2);
-      for (const file of files) {
-        const pid = Number(
-          await readFile(join(cwd, "child-pids", file), "utf8"),
-        );
-        expect(() => process.kill(pid, 0)).toThrow();
+  return new Promise<void>((resolve) => {
+    const off = client.onEvent((e) => {
+      if (matches(e)) {
+        off();
+        resolve();
       }
     });
-    await writeFile(join(cwd, "parent-release"), "continue");
-    await settled.promise;
-    const messages = await client.getMessages();
-    const batches = messages.filter(
-      (m) => m.role === "custom" && m.customType === "pi-sub:response",
-    );
-    expect(batches).toHaveLength(1);
-    expect(batches[0]).toMatchObject({
+    onTestFinished(off);
+  });
+}
+
+function chooseModel(client: RpcClient, model: string, thinking: string) {
+  let offered: string[] | undefined;
+  // RpcClient exposes the UI requests but has no public method to answer them.
+  const off = client.onEvent(
+    (e: JsonAgentSessionEvent | RpcExtensionUIRequest) => {
+      if (e.type !== "extension_ui_request" || e.method !== "select") return;
+      const value = offered ? thinking : model;
+      offered ??= e.options;
+      const answer: RpcExtensionUIResponse = {
+        type: "extension_ui_response",
+        id: e.id,
+        ...(e.options.includes(value) ? { value } : { cancelled: true }),
+      };
+      client["process"]!.stdin!.write(`${JSON.stringify(answer)}\n`);
+    },
+  );
+  return client
+    .prompt("/sub:model WORKER-TEST/oth")
+    .then(() => expect(offered).toEqual([model]))
+    .finally(off);
+}
+
+test("changing the subagent model affects only new tasks, not the parent or a continuation", async () => {
+  const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
+  await h.ask("read-via-wait");
+  const first = await h.result();
+  const original = await h.journal();
+  await chooseModel(h.client, "worker-test/other", "high");
+  expect(JSON.parse(await readFile(h.config, "utf8"))).toEqual({
+    provider: "worker-test",
+    model: "other",
+    thinking: "high",
+  });
+  await h.ask("refine-task");
+  await h.ask("accept");
+  expect(await h.result()).toMatchObject({ id: first.id, status: "accepted" });
+  await h.ask("delegate");
+  const fresh = await h.result();
+  expect(fresh.status).toBe("accepted");
+  expect(fresh.id).not.toBe(first.id);
+  expect(await h.client.getState()).toMatchObject({
+    model: { id: "fake" },
+    thinkingLevel: "off",
+  });
+  expect(
+    (await readFile(join(h.cwd, "model-requests"), "utf8")).trim().split("\n"),
+  ).toEqual([
+    "worker-test/fake:off",
+    "worker-test/fake:off",
+    "worker-test/other:high",
+  ]);
+  // Count actual journal usage once across two tasks and a continuation.
+  const childTokens =
+    (await assistantTokens(original)) +
+    (await assistantTokens(await h.journal()));
+  const parentTokens = (await h.client.getMessages()).reduce(
+    (sum, m) => sum + (m.role === "assistant" ? m.usage.totalTokens : 0),
+    0,
+  );
+  expect(childTokens).toBeGreaterThan(0);
+  expect((await h.client.getSessionStats()).tokens.total).toBe(
+    parentTokens + childTokens,
+  );
+}, 30000);
+
+test.each([
+  ["no selected model", { configured: false }, /\/sub:model/],
+  ["untrusted project", { trusted: false }, /trust/i],
+] as const)(
+  "%s prevents delegation",
+  async (_, options, diagnostic) => {
+    const h = await host(options);
+    await h.ask("start");
+    expect(await h.lastTool("sub_task")).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: expect.stringMatching(diagnostic) }],
+    });
+    await expect(readFile(h.marker)).rejects.toMatchObject({ code: "ENOENT" });
+  },
+  20000,
+);
+
+test("a failed task's full report can be read after acceptance but not in a new session", async () => {
+  const h = await host();
+  await h.ask("failure");
+  const failed = await h.result();
+  expect(failed.status).toBe("failed");
+  expect(failed.error).not.toContain("END_OF_FAILURE_REPORT");
+  await h.ask("accept");
+  expect(await h.result()).toMatchObject({
+    status: "accepted",
+    report: { id: failed.report.id },
+  });
+  const page = `report:${failed.report.id}:${failed.report.bytes - 100}`;
+  await h.ask(page);
+  expect((await h.lastTool("sub_result")).content).toEqual([
+    { type: "text", text: expect.stringContaining("END_OF_FAILURE_REPORT") },
+  ]);
+  await h.client.newSession();
+  await h.ask(page);
+  expect((await h.lastTool("sub_result")).isError).toBe(true);
+}, 30000);
+
+test("concurrent replies arrive once in the parent's already scheduled turn", async () => {
+  const h = await host();
+  const settled = h.client.promptAndWait("integration:batch", undefined, 15000);
+  try {
+    await vi.waitFor(async () => {
+      const pids = (await readFile(h.marker, "utf8"))
+        .trim()
+        .split("\n")
+        .map(Number);
+      expect(new Set(pids).size).toBe(2);
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
+    }, 10000);
+  } finally {
+    await writeFile(join(h.cwd, "parent-release"), "");
+    await settled;
+  }
+  expect(await h.replies()).toMatchObject([
+    {
       details: {
         tasks: [
           { description: "First review" },
           { description: "Second review" },
         ],
       },
-    });
-    expect(messages.filter((m) => m.role === "assistant")).toHaveLength(2);
-  } finally {
-    settled.dispose();
-    await dispose();
-  }
-}, 30000);
+    },
+  ]);
+  expect((await h.client.getSessionStats()).assistantMessages).toBe(2);
+}, 20000);
 
-test("a large child failure is bounded and remains readable by report reference", async () => {
-  const { client, dispose } = await host({ WORKER_TEST_LARGE_CHILD: "1" });
-  try {
-    await client.promptAndWait("integration:failure", undefined, 20000);
-    await eventually(async () => {
-      const message = (await client.getMessages()).findLast(
-        (m) => m.role === "custom" && m.customType === "pi-sub:response",
-      );
-      expect(message).toBeDefined();
-    });
-    await eventually(async () =>
-      expect((await client.getState()).isStreaming).toBe(false),
-    );
-    await client.promptAndWait("integration:inspect", undefined, 20000);
-    const failed = await latestResult(client);
-    expect(failed).toMatchObject({
-      status: "failed",
-      error: expect.stringContaining("fatal synthetic failure"),
-      report: { id: expect.any(String) },
-    });
-    expect(Buffer.byteLength(failed.error!)).toBeLessThanOrEqual(240);
-    await client.promptAndWait(
-      `integration:report:${failed.report!.id}:0`,
-      undefined,
-      20000,
-    );
-    const page = (await client.getMessages()).findLast(
-      (m) => m.role === "toolResult" && m.toolName === "sub_result",
-    );
-    expect(page).toMatchObject({ isError: false });
-    expect(JSON.stringify(page)).toContain("fatal synthetic failure");
-    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(8192);
-  } finally {
-    await dispose();
-  }
-}, 40000);
-
-test("native session replacement closes active children before removing their journals", async () => {
-  const { client, cwd, marker, dispose } = await host({
-    WORKER_TEST_SLOW_CHILD: "1",
-    WORKER_TEST_CHILD_PIDS: "1",
-  });
-  try {
-    await client.promptAndWait("integration:notify", undefined, 20000);
-    await eventually(() => readFile(marker));
-    const message = (await client.getMessages()).find(
-      (message) =>
-        message.role === "toolResult" && message.toolName === "sub_task",
-    );
-    if (!message || message.role !== "toolResult")
-      throw new Error("Missing task");
-    const task = details(message);
-    const pid = Number(
-      await eventually(() =>
-        readFile(join(cwd, "child-pids", basename(task.sessionFile)), "utf8"),
-      ),
-    );
-    expect(() => process.kill(pid, 0)).not.toThrow();
-    expect(await client.newSession()).toMatchObject({ cancelled: false });
-    expect(() => process.kill(pid, 0)).toThrow();
-    await expect(access(dirname(task.sessionFile))).rejects.toThrow();
-  } finally {
-    await dispose();
-  }
-}, 30000);
-
-/** Real parent Pi + real child Pi; only the model provider is synthetic. */
-test("delegates from a file-authored selection and reports original child usage once", async () => {
-  const { client, dispose, cwd } = await host();
-  try {
-    await client.promptAndWait("integration:delegate", undefined, 20000);
-    const messages = await client.getMessages();
-    expect(await latestResult(client)).toMatchObject({ status: "accepted" });
-    const stats = await client.getSessionStats();
-    const task = messages.findLast(
-      (message) =>
-        message.role === "toolResult" && message.toolName === "sub_task",
-    );
-    if (!task || task.role !== "toolResult") throw new Error("Missing task");
-    const childTokens = await assistantTokens(details(task).sessionFile);
-    const parentTokens = messages.reduce(
-      (sum, message) =>
-        sum + (message.role === "assistant" ? message.usage.totalTokens : 0),
-      0,
-    );
-    expect(childTokens).toBeGreaterThan(0);
-    expect(stats.tokens.total).toBe(parentTokens + childTokens);
-    const exported = await client.exportHtml(join(cwd, "views.html"));
-    const html = await readFile(exported.path, "utf8");
-    const embedded =
-      /<script id="session-data" type="application\/json">([^<]+)<\/script>/.exec(
-        html,
-      );
-    expect(embedded).not.toBeNull();
-    const exportedData = JSON.parse(
-      Buffer.from(embedded![1]!, "base64").toString("utf8"),
-    );
-    expect(exportedData.renderedTools).toBeDefined();
-
-    const created = nextEvent(
-      client,
-      (event) =>
-        event.type === "tool_execution_end" && event.toolName === "sub_task",
-    );
-    try {
-      await client.prompt("integration:pause");
-      await created.promise;
-      const settled = client.waitForIdle(15000);
-      expect(await client.prompt("/sub:pause")).toBe("handled");
-      await settled;
-    } finally {
-      created.dispose();
-    }
-    await client.promptAndWait("integration:inspect", undefined, 20000);
-    expect(await latestResult(client)).toMatchObject({ status: "paused" });
-    await client.promptAndWait("integration:continue", undefined, 20000);
-    await client.promptAndWait("integration:accept", undefined, 20000);
-    const accepted = await latestResult(client);
-    expect(accepted).toMatchObject({ status: "accepted" });
-  } finally {
-    await dispose();
-  }
-}, 60000);
-
-test("the selected model delegates independently of the parent model scope", async () => {
-  const { client, dispose } = await host(
-    { WORKER_TEST_TWO_MODELS: "1" },
-    { selection: { provider: "worker-test", model: "other", thinking: "off" } },
-  );
-  try {
-    expect((await client.getState()).model?.id).toBe("fake");
-    await client.promptAndWait("integration:delegate", undefined, 20000);
-    expect(await latestResult(client)).toMatchObject({ status: "accepted" });
-    const created = (await client.getMessages()).findLast(
-      (m) => m.role === "toolResult" && m.toolName === "sub_task",
-    );
-    if (!created || created.role !== "toolResult") throw Error("Missing task");
-    expect(details(created).execution).toBe("worker-test/other:off");
-  } finally {
-    await dispose();
-  }
-}, 30000);
-
-test("picker changes apply to new tasks while continuations keep their model", async () => {
-  const { client, agentDir, dispose } = await host({
-    WORKER_TEST_TWO_MODELS: "1",
-  });
-  try {
-    await client.promptAndWait("integration:read-via-wait", undefined, 20000);
-    const first = await latestResult(client);
-    const options: string[][] = [];
-    // RpcClient forwards extension UI events but has no API to answer them.
-    const unsubscribe = client.onEvent(
-      (event: JsonAgentSessionEvent | RpcExtensionUIRequest) => {
-        if (event.type !== "extension_ui_request" || event.method !== "select")
-          return;
-        options.push(event.options);
-        const response: RpcExtensionUIResponse = {
-          type: "extension_ui_response",
-          id: event.id,
-          value: options.length === 1 ? "worker-test/other" : "off",
-        };
-        client["process"]!.stdin!.write(`${JSON.stringify(response)}\n`);
-      },
-    );
-    try {
-      expect(await client.prompt("/sub:model")).toBe("handled");
-    } finally {
-      unsubscribe();
-    }
-    expect(options).toEqual([
-      expect.arrayContaining(["worker-test/other"]),
-      expect.arrayContaining(["off"]),
-    ]);
-    expect(
-      JSON.parse(await readFile(join(agentDir, "pi-sub-model.json"), "utf8")),
-    ).toEqual({ provider: "worker-test", model: "other", thinking: "off" });
-    await client.promptAndWait("integration:refine-task", undefined, 20000);
-    await client.promptAndWait("integration:accept", undefined, 20000);
-    const continued = (await client.getMessages()).findLast(
-      (m) => m.role === "toolResult" && m.toolName === "sub_result",
-    );
-    if (!continued || continued.role !== "toolResult")
-      throw Error("Missing continuation");
-    expect(details(continued)).toMatchObject({
-      id: first.id,
-      execution: "worker-test/fake:off",
-    });
-    await client.promptAndWait("integration:delegate", undefined, 20000);
-    const fresh = (await client.getMessages()).findLast(
-      (m) => m.role === "toolResult" && m.toolName === "sub_task",
-    );
-    if (!fresh || fresh.role !== "toolResult")
-      throw Error("Missing fresh task");
-    expect(details(fresh)).toMatchObject({
-      execution: "worker-test/other:off",
-    });
-    expect(details(fresh).id).not.toBe(first.id);
-  } finally {
-    await dispose();
-  }
-}, 40000);
-
-test.each([
-  [
-    "unconfigured",
-    undefined,
-    /No subagent model configured\. Run \/sub:model to select one\./,
-  ],
-  [
-    "unavailable",
-    { provider: "worker-test", model: "missing", thinking: "off" },
-    /Subagent model worker-test\/missing is unavailable\. Check model availability or run \/sub:model to select another\./,
-  ],
-])(
-  "an %s selection is rejected explicitly",
-  async (_label, selection, diagnostic) => {
-    const { client, dispose } = await host({}, { selection });
-    try {
-      await client.promptAndWait("integration:probe", undefined, 20000);
-      const result = (await client.getMessages()).findLast(
-        (m) => m.role === "toolResult" && m.toolName === "sub_task",
-      );
-      expect(result).toMatchObject({ isError: true });
-      expect(JSON.stringify(result)).toMatch(diagnostic);
-    } finally {
-      await dispose();
-    }
-  },
-  30000,
-);
-
-test("an RPC abort stops the parent only: its child finishes and the reply waits for the user", async () => {
-  const { client, marker, dispose } = await host({
-    WORKER_TEST_SLOW_CHILD: "1",
-  });
-  // Retry backoff has no live signal; only settlement reports this abort.
-  const retry = nextEvent(client, (event) => event.type === "auto_retry_start");
-  const responses = async () =>
-    (await client.getMessages()).filter(
-      (message) =>
-        message.role === "custom" && message.customType === "pi-sub:response",
-    );
-  try {
-    await client.prompt("integration:retry");
-    await retry.promise;
-    await eventually(() => readFile(marker));
-    await client.abort();
-    const stopped = (await client.getSessionStats()).assistantMessages;
-    // The child answers after ten seconds without anyone continuing it.
-    await new Promise((resolve) => setTimeout(resolve, 12000));
-    expect((await client.getState()).isStreaming).toBe(false);
-    expect((await client.getSessionStats()).assistantMessages).toBe(stopped);
-    expect(await responses()).toHaveLength(0);
-    await client.promptAndWait("And now?", undefined, 20000);
-    expect(await responses()).toHaveLength(1);
-    await client.promptAndWait("integration:inspect", undefined, 20000);
-    expect(await latestResult(client)).toMatchObject({
-      status: "ready",
-    });
-  } finally {
-    retry.dispose();
-    await dispose();
-  }
-}, 60000);
-
-test("a steering message ends the parent's wait at once and leaves the child running", async () => {
-  const { client, marker, dispose } = await host({
-    WORKER_TEST_SLOW_CHILD: "1",
-  });
+test("steering releases a waiting parent; its child still delivers its reply once", async () => {
+  const h = await host({ env: { WORKER_TEST_GATE: "1" } });
   const waiting = nextEvent(
-    client,
-    (event) =>
-      event.type === "tool_execution_start" && event.toolName === "sub_result",
+    h.client,
+    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
   );
-  try {
-    await client.prompt("integration:read-via-wait");
-    await waiting.promise;
-    await eventually(() => readFile(marker));
-    // The child answers after ten seconds and the wait would last fifteen.
-    const settled = client.waitForIdle(8000);
-    expect(await client.steer("One more thing.")).toBe("queued");
-    await settled;
-    const messages = await client.getMessages();
-    const index = messages.findLastIndex(
-      (message) =>
-        message.role === "toolResult" && message.toolName === "sub_result",
-    );
-    expect(await latestResult(client)).toMatchObject({ status: "active" });
-    expect(JSON.stringify(messages[index + 1])).toContain("One more thing.");
-    expect(messages.at(-1)?.role).toBe("assistant");
-    // Never interrupted: the reply still arrives on its own.
-    await eventually(async () =>
-      expect(
-        (await client.getMessages()).some(
-          (message) =>
-            message.role === "custom" &&
-            message.customType === "pi-sub:response",
-        ),
-      ).toBe(true),
-    );
-  } finally {
-    waiting.dispose();
-    await dispose();
-  }
-}, 60000);
+  await h.client.prompt("integration:read-via-wait");
+  await waiting;
+  const idle = h.client.waitForIdle(8000);
+  expect(await h.client.steer("One more thing.")).toBe("queued");
+  await idle;
+  expect(await h.result()).toMatchObject({ status: "active" });
+  await h.release();
+  await vi.waitFor(
+    async () => expect(await h.replies()).toHaveLength(1),
+    10000,
+  );
+}, 20000);
 
-test("the idle RPC operator pause pauses children without calling the parent model", async () => {
-  const { client, marker, dispose } = await host({
-    WORKER_TEST_SLOW_CHILD: "1",
+test("aborting the parent does not stop the child or let its reply restart the parent", async () => {
+  const h = await host({ env: { WORKER_TEST_GATE: "1" } });
+  const waiting = nextEvent(
+    h.client,
+    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
+  );
+  await h.client.prompt("integration:read-via-wait");
+  await waiting;
+  const child = await h.pid();
+  const idle = h.client.waitForIdle(8000);
+  await h.client.abort();
+  await idle;
+  expect(() => process.kill(child, 0)).not.toThrow();
+  await h.release();
+  await vi.waitFor(() => expect(() => process.kill(child, 0)).toThrow(), 10000);
+  expect(await h.replies()).toHaveLength(0);
+  await h.ask("inspect");
+  expect(await h.result()).toMatchObject({
+    status: "ready",
+    response: "fake response",
   });
-  try {
-    await client.promptAndWait("integration:pause", undefined, 20000);
-    await eventually(() => readFile(marker));
-    const before = await client.getSessionStats();
-    expect(await client.prompt("/sub:pause")).toBe("handled");
-    expect((await client.getSessionStats()).assistantMessages).toBe(
-      before.assistantMessages,
-    );
-    await client.promptAndWait("integration:inspect", undefined, 20000);
-    expect(await latestResult(client)).toMatchObject({ status: "paused" });
-  } finally {
-    await dispose();
-  }
-}, 60000);
+}, 25000);
+
+test("operator pause stops the child and session replacement cleans up a resumed execution", async () => {
+  const h = await host({ env: { WORKER_TEST_GATE: "1" } });
+  await h.ask("start");
+  const child = await h.pid();
+  const journal = await h.journal();
+  await h.client.prompt("/sub:pause");
+  expect(() => process.kill(child, 0)).toThrow();
+  await h.ask("inspect");
+  expect(await h.result()).toMatchObject({ status: "paused" });
+  await rm(h.marker);
+  await h.client.prompt("/sub:continue");
+  const resumed = await h.pid();
+  expect(await h.client.newSession()).toMatchObject({ cancelled: false });
+  expect(() => process.kill(resumed, 0)).toThrow();
+  await expect(access(dirname(journal))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+}, 25000);

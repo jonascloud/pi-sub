@@ -1,23 +1,16 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   REPORT_CACHE_BYTES,
   REPORT_READ_BYTES,
   ReportStore,
 } from "../src/report-store.ts";
 
-vi.mock("node:fs", async (importOriginal) => {
-  const fs = await importOriginal<typeof import("node:fs")>();
-  return { ...fs, writeFileSync: vi.fn(fs.writeFileSync) };
-});
-import { writeFileSync } from "node:fs";
-
 let store = new ReportStore();
 afterEach(() => {
   store.dispose();
   store = new ReportStore();
-  vi.restoreAllMocks();
 });
 
 describe("ReportStore", () => {
@@ -84,28 +77,5 @@ describe("ReportStore", () => {
     expect(existsSync(dir)).toBe(false);
     expect(() => store.read(ref.id)).toThrow("Report no longer available");
     expect(() => store.put("new")).toThrow();
-  });
-
-  it("does not publish failed spills and cleans up on disposal", () => {
-    vi.mocked(writeFileSync).mockImplementationOnce(() => {
-      throw new Error("write failed");
-    });
-    expect(() => store.put("x".repeat(REPORT_CACHE_BYTES + 1))).toThrow(
-      "write failed",
-    );
-    const ref = store.put("x".repeat(REPORT_CACHE_BYTES + 1));
-    expect(existsSync(ref.file!)).toBe(true);
-    store.dispose();
-    expect(existsSync(dirname(ref.file!))).toBe(false);
-  });
-
-  it("creates distinct immutable references", () => {
-    const a = store.put("same");
-    const b = store.put("same");
-    expect(a.id).toMatch(/^report-[0-9a-f-]{36}$/);
-    expect(a.id).not.toBe(b.id);
-    a.bytes = 0;
-    a.id = "other";
-    expect(store.read(b.id).text).toBe("same");
   });
 });

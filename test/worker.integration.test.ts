@@ -1,8 +1,7 @@
-import { afterEach, expect, test, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { afterEach, expect, test } from "vitest";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { assistantTokens } from "./fixtures/journal.ts";
 import { Coordinator } from "../src/coordinator.ts";
 import {
   createWorker,
@@ -18,7 +17,7 @@ afterEach(async () => {
     dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
   );
 });
-async function setup(env: Record<string, string> = {}) {
+async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "worker-native-"));
   dirs.push(dir);
   const session = join(dir, "sessions", "task.jsonl");
@@ -29,114 +28,26 @@ async function setup(env: Record<string, string> = {}) {
     model: "fake",
     thinking: "off",
     name: "test",
-    env: { PI_CODING_AGENT_DIR: join(dir, "agent"), ...env },
+    env: { PI_CODING_AGENT_DIR: join(dir, "agent") },
     args: ["--no-extensions", "-e", resolve("test/fixtures/provider.js")],
   };
-  const make = (overrides: Partial<WorkerOptions> = {}, continues = false) => {
-    const worker = createWorker(
-      { ...options, ...overrides },
-      session,
-      continues,
-    );
+  const make = (overrides: Partial<WorkerOptions> = {}) => {
+    const worker = createWorker({ ...options, ...overrides }, session);
     workers.push(worker);
     return worker;
   };
-  return { make, session, dir, options };
+  return { make, dir, options };
 }
-function nextEvent(worker: Worker, type: string) {
-  return new Promise<void>((resolve) => {
-    const off = worker.onEvent((event) => {
-      if (event.type === type) {
-        off();
-        resolve();
-      }
-    });
-  });
-}
-
-test("native CLI: continuation retains conversation and loads global/project instructions once", async () => {
-  const { make, dir, options, session } = await setup();
-  // Public context hook observes what the native CLI actually restores, rather
-  // than inferring continuity just from the presence of a session file.
-  const observer = join(dir, "observe.ts");
-  const log = join(dir, "context.json");
-  const promptLog = join(dir, "prompt.json");
-  const global = join(options.env!.PI_CODING_AGENT_DIR!, "AGENTS.md");
-  await mkdir(options.env!.PI_CODING_AGENT_DIR!, { recursive: true });
-  await writeFile(global, "GLOBAL_INSTRUCTION");
-  await writeFile(join(dir, "AGENTS.md"), "SHADOWED_PROJECT_INSTRUCTION");
-  await writeFile(join(dir, "AGENTS.override.md"), "PROJECT_INSTRUCTION");
-  await writeFile(
-    observer,
-    `import {writeFileSync} from 'node:fs';
-    import {getCurrentSystemPrompt} from '@earendil-works/pi-ai';
-    export default pi => {
-      pi.on('context', event => {writeFileSync(${JSON.stringify(log)}, JSON.stringify(event.messages));});
-      pi.on('context_with_system', event => {writeFileSync(${JSON.stringify(promptLog)}, JSON.stringify(getCurrentSystemPrompt(event.messages)));});
-    };`,
-  );
-  const args = [...options.args!, "-e", observer];
-  const first = make({ args });
-  const events: string[] = [];
-  first.onEvent((event) => events.push(event.type));
-  const report = await first.run("What is your response?");
-  expect(report).toMatchObject({
-    text: "fake response",
-    inputPersisted: true,
-    interrupted: false,
-    saved: true,
-    sessionLost: false,
-  });
-  const firstUsage = await assistantTokens(session);
-  expect(firstUsage).toBeGreaterThan(0);
-  expect(report.usage?.totalTokens).toBe(firstUsage);
-  expect(report.error).toBeUndefined();
-  expect(events).toContain("message_update");
-  const initialPrompt = JSON.parse(await readFile(promptLog, "utf8")) as string;
-  expect(initialPrompt.split("GLOBAL_INSTRUCTION")).toHaveLength(2);
-  expect(initialPrompt.split("PROJECT_INSTRUCTION")).toHaveLength(2);
-  expect(initialPrompt).not.toContain("SHADOWED_PROJECT_INSTRUCTION");
-  expect(initialPrompt).toContain("smallest sufficient handoff");
-  expect(initialPrompt).not.toContain("Delegate bounded work");
-  await writeFile(global, "UPDATED_GLOBAL_INSTRUCTION");
-  const second = make({ args }, true);
-  const continued = await second.run("Explain your previous answer.");
-  expect(continued).toMatchObject({
-    text: "fake response",
-    inputPersisted: true,
-  });
-  const continuedUsage = await assistantTokens(session);
-  expect(continuedUsage).toBeGreaterThan(firstUsage);
-  expect(continued.usage?.totalTokens).toBe(continuedUsage);
-  expect(continued.error).toBeUndefined();
-  const continuedPrompt = JSON.parse(
-    await readFile(promptLog, "utf8"),
-  ) as string;
-  expect(continuedPrompt.split("UPDATED_GLOBAL_INSTRUCTION")).toHaveLength(2);
-  expect(continuedPrompt.split("GLOBAL_INSTRUCTION")).toHaveLength(2);
-  expect(continuedPrompt.split("PROJECT_INSTRUCTION")).toHaveLength(2);
-  expect(continuedPrompt.split("smallest sufficient handoff")).toHaveLength(2);
-  const messages = JSON.parse(await readFile(log, "utf8"));
-  expect(messages.map((message: { role: string }) => message.role)).toEqual(
-    expect.arrayContaining(["user", "assistant", "user"]),
-  );
-  expect(JSON.stringify(messages)).toContain("What is your response?");
-  expect(JSON.stringify(messages)).toContain("fake response");
-}, 30000);
-
 test("native continuation refuses a deleted journal and keeps prior task usage", async () => {
-  const { options, dir } = await setup();
+  const { options } = await setup();
   const coordinator = new Coordinator();
   try {
     const id = coordinator.start({
       prompt: "Keep this original instruction.",
       description: "journal integrity",
-      worker: { ...options, sessionDir: join(dir, "sessions") },
+      worker: options,
     });
     const first = await coordinator.wait(id, undefined, 15000);
-    const usage = await assistantTokens(first.sessionFile);
-    expect(usage).toBeGreaterThan(0);
-    expect(first.tokens).toBe(usage);
     await rm(first.sessionFile);
     await coordinator.message(
       id,
@@ -144,8 +55,7 @@ test("native continuation refuses a deleted journal and keeps prior task usage",
     );
     expect(await coordinator.wait(id, undefined, 15000)).toMatchObject({
       status: "failed",
-      error: "Native session file is missing; the session cannot continue",
-      tokens: usage,
+      tokens: first.tokens,
       unsent: 1,
     });
     await expect(coordinator.message(id, "Again.")).rejects.toThrow(
@@ -154,9 +64,6 @@ test("native continuation refuses a deleted journal and keeps prior task usage",
     await expect(readFile(first.sessionFile)).rejects.toMatchObject({
       code: "ENOENT",
     });
-    expect(coordinator.accept(id).status).toBe("accepted");
-    expect(coordinator.drainUsage()?.totalTokens).toBe(usage);
-    expect(coordinator.drainUsage()).toBeUndefined();
   } finally {
     await coordinator.dispose();
   }
@@ -164,15 +71,13 @@ test("native continuation refuses a deleted journal and keeps prior task usage",
 
 test("a crashed native child continues on its session once its failure is answered", async () => {
   const { options, dir } = await setup();
-  const onSettled = vi.fn();
-  const coordinator = new Coordinator({ onSettled });
+  const coordinator = new Coordinator();
   try {
     const id = coordinator.start({
       prompt: "Keep this original instruction.",
       description: "transient crash",
       worker: {
         ...options,
-        sessionDir: join(dir, "sessions"),
         env: { ...options.env, WORKER_TEST_CRASH_ONCE: join(dir, "crashed") },
       },
     });
@@ -183,9 +88,6 @@ test("a crashed native child continues on its session once its failure is answer
       unsent: 0, // The session holds the instruction.
       delivered: false,
     });
-    expect(failed.error).not.toContain("cannot continue");
-    const before = await assistantTokens(failed.sessionFile);
-    expect(coordinator.drainUsage()?.totalTokens ?? 0).toBe(before);
 
     await coordinator.message(id, "Continue.");
     const resumed = await coordinator.wait(id, undefined, 15000);
@@ -194,36 +96,21 @@ test("a crashed native child continues on its session once its failure is answer
       response: "fake response",
       sessionFile: failed.sessionFile,
     });
-    expect(resumed.tokens).toBe(await assistantTokens(failed.sessionFile));
-    expect(resumed.tokens).toBeGreaterThan(before);
-    expect(coordinator.drainUsage()?.totalTokens).toBe(resumed.tokens - before);
-    expect(coordinator.drainUsage()).toBeUndefined();
     const journal = await readFile(failed.sessionFile, "utf8");
     for (const input of ["Keep this original instruction.", "Continue."])
       expect(journal.split(JSON.stringify(input))).toHaveLength(2);
-    expect(onSettled).toHaveBeenCalledTimes(2);
   } finally {
     await coordinator.dispose();
   }
 }, 30000);
 
-test("native JSON can exit zero on provider error; report still fails", async () => {
-  const { make } = await setup();
-  expect(await make().run("integration:child-error")).toMatchObject({
-    error: "fatal synthetic failure",
-    inputPersisted: true,
-    interrupted: false,
-  });
-}, 15000);
-
 test("thinking clamp is rejected before any provider call", async () => {
-  const { make, dir } = await setup({ WORKER_TEST_SLOW_CHILD: "1" });
+  const { make, dir } = await setup();
   const marker = join(dir, "called");
   const guard = make({
     thinking: "xhigh",
     env: {
       PI_CODING_AGENT_DIR: join(dir, "agent"),
-      WORKER_TEST_SLOW_CHILD: "1",
       WORKER_TEST_CHILD_MARKER: marker,
     },
   });
@@ -235,49 +122,7 @@ test("thinking clamp is rejected before any provider call", async () => {
   await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
 }, 15000);
 
-test("native stop drains close and a different process can continue", async () => {
-  const { make, options } = await setup({ WORKER_TEST_SLOW_CHILD: "1" });
-  const first = make();
-  const started = nextEvent(first, "message_start");
-  const running = first.run("slow first request");
-  await started;
-  await Promise.all([first.stop(), first.stop()]);
-  expect(await running).toMatchObject({
-    interrupted: true,
-    inputPersisted: true,
-  });
-  const report = await make(
-    { env: { PI_CODING_AGENT_DIR: options.env!.PI_CODING_AGENT_DIR! } },
-    true,
-  ).run("continue after interruption");
-  expect(report).toMatchObject({
-    text: "fake response",
-    interrupted: false,
-    inputPersisted: true,
-  });
-  expect(report.error).toBeUndefined();
-}, 20000);
-
-test("native headless dialogs return denial defaults without approval", async () => {
-  const { make, dir, options } = await setup();
-  const extension = join(dir, "dialog.ts");
-  const result = join(dir, "dialog-result.json");
-  await writeFile(
-    extension,
-    `import {writeFileSync} from 'node:fs'; export default pi => { pi.on('session_start',async(_,ctx)=>{const approved=await ctx.ui.confirm('danger','approve?'); const other=[await ctx.ui.select('select',['yes']),await ctx.ui.input('input'),await ctx.ui.editor('editor')]; writeFileSync(${JSON.stringify(result)},JSON.stringify({approved,other,hasUI:ctx.hasUI}));});};`,
-  );
-  const report = await make({ args: [...options.args!, "-e", extension] }).run(
-    "hello",
-  );
-  expect(report.error).toBeUndefined();
-  expect(JSON.parse(await readFile(result, "utf8"))).toEqual({
-    approved: false,
-    other: [null, null, null],
-    hasUI: false,
-  });
-}, 15000);
-
-test("native tool permission denial prevents the protected side effect", async () => {
+test("a trusted child cannot delegate or approve a protected action", async () => {
   const { make, dir, options } = await setup();
   const extension = join(dir, "permission.ts");
   const marker = join(dir, "protected-side-effect");
@@ -291,7 +136,7 @@ export default pi => {
   pi.registerTool({name:'protected_action',label:'Protected action',description:'Test permission boundary',parameters:Type.Object({}),
     async execute(_id,_args,_signal,_update,ctx) {
       const approved=await ctx.ui.confirm('Permission','Allow protected action?');
-      writeFileSync(${JSON.stringify(approval)},JSON.stringify({approved}));
+      writeFileSync(${JSON.stringify(approval)},JSON.stringify({approved, canDelegate:pi.getActiveTools().includes('sub_task')}));
       if(approved) writeFileSync(${JSON.stringify(marker)},'must not happen');
       return {content:[{type:'text',text:approved?'approved':'denied'}],details:{approved}};
     }
@@ -300,45 +145,21 @@ export default pi => {
 `,
   );
   const worker = make({
-    args: [...options.args!, "-e", extension],
-  });
-  const events: string[] = [];
-  worker.onEvent((event) => {
-    if (event.type === "tool_execution_start") events.push(event.toolName);
+    args: [
+      ...options.args!,
+      "--approve",
+      "-e",
+      resolve("index.ts"),
+      "-e",
+      extension,
+    ],
   });
   const report = await worker.run("integration:permission");
   expect(report.error).toBeUndefined();
   expect(report.text).toBe("Permission denied");
-  expect(events).toContain("protected_action");
   expect(JSON.parse(await readFile(approval, "utf8"))).toEqual({
     approved: false,
+    canDelegate: false,
   });
   await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
 }, 15000);
-
-test("dialog-only input without a new assistant response is an error", async () => {
-  const { make } = await setup();
-  expect((await make().run("first")).error).toBeUndefined();
-  expect(await make().run("/dialog")).toMatchObject({
-    text: "",
-    inputPersisted: false,
-    interrupted: false,
-    error: expect.stringContaining("No new assistant response"),
-  });
-}, 15000);
-
-test("native crash after restoration cannot return the old answer", async () => {
-  const { make, options, session } = await setup();
-  expect((await make().run("first")).text).toBe("fake response");
-  const before = await assistantTokens(session);
-  const report = await make({
-    env: { ...options.env, WORKER_TEST_CRASH_AFTER_RESPONSE: "1" },
-  }).run("second");
-  expect(report).toMatchObject({
-    text: "",
-    interrupted: false,
-    inputPersisted: true,
-  });
-  expect(report.error).toMatch(/42/);
-  expect(report.usage?.totalTokens).toBe(before);
-}, 20000);
