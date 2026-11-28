@@ -53,7 +53,7 @@ test.each(["missing", "empty", "truncated"])(
           env: { ...options.env, WORKER_TEST_CHILD_MARKER: marker },
         },
       });
-      const first = await coordinator.wait(id, undefined, 15000);
+      const first = (await coordinator.wait([id], undefined, 15000))[0]!;
       expect(first.status).toBe("ready");
       expect(first.tokens).toBeGreaterThan(0);
       const calls = await readFile(marker, "utf8");
@@ -64,11 +64,9 @@ test.each(["missing", "empty", "truncated"])(
         id,
         "Continue without losing the original instruction.",
       );
-      expect(await coordinator.wait(id, undefined, 15000)).toMatchObject({
-        status: "failed",
-        tokens: first.tokens,
-        unsent: 1,
-      });
+      expect(await coordinator.wait([id], undefined, 15000)).toMatchObject([
+        { status: "failed", tokens: first.tokens, unsent: 1 },
+      ]);
       await expect(coordinator.message(id, "Again.")).rejects.toThrow(
         "session is lost",
       );
@@ -97,7 +95,7 @@ test("a crashed native child continues on its session once its failure is answer
         env: { ...options.env, WORKER_TEST_CRASH_ONCE: join(dir, "crashed") },
       },
     });
-    const failed = await coordinator.wait(id, undefined, 15000);
+    const failed = (await coordinator.wait([id], undefined, 15000))[0]!;
     expect(failed).toMatchObject({
       status: "failed",
       error: expect.stringMatching(/^Native process exited 42/),
@@ -108,12 +106,13 @@ test("a crashed native child continues on its session once its failure is answer
     // A partial final write does not invalidate an intact session header or earlier entries.
     await appendFile(failed.sessionFile, '{"type":"message"');
     await coordinator.message(id, "Continue.");
-    const resumed = await coordinator.wait(id, undefined, 15000);
-    expect(resumed).toMatchObject({
-      status: "ready",
-      response: "fake response",
-      sessionFile: failed.sessionFile,
-    });
+    expect(await coordinator.wait([id], undefined, 15000)).toMatchObject([
+      {
+        status: "ready",
+        response: "fake response",
+        sessionFile: failed.sessionFile,
+      },
+    ]);
     const journal = await readFile(failed.sessionFile, "utf8");
     for (const input of ["Keep this original instruction.", "Continue."])
       expect(journal.split(JSON.stringify(input))).toHaveLength(2);

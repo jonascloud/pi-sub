@@ -82,6 +82,12 @@ function taskDetails(task: TaskView) {
 }
 export type TaskDetails = ReturnType<typeof taskDetails>;
 
+export function countStatuses(tasks: readonly Pick<TaskView, "status">[]) {
+  const counts: Partial<Record<TaskView["status"], number>> = {};
+  for (const { status } of tasks) counts[status] = (counts[status] ?? 0) + 1;
+  return counts;
+}
+
 /** Bound the whole handoff. Keep any report this envelope refers to readable on delivery. */
 function envelope(
   text: string,
@@ -114,7 +120,9 @@ function taskHandoff(
     content,
     details: {
       tasks: (report ? tasks.slice(0, 8) : tasks).map(taskDetails),
-      ...(report ? { report, count: tasks.length } : {}),
+      ...(report
+        ? { report, count: tasks.length, statusCounts: countStatuses(tasks) }
+        : {}),
     },
   };
 }
@@ -145,7 +153,8 @@ function replyText(task: TaskView) {
       : `${header} failed\n${task.error}${task.response ? `\n\nLast response:\n${task.response}` : ""}`;
   return (
     body +
-    (task.report && task.report.bytes > INLINE_BYTES
+    (task.report &&
+    (task.report.bytes > INLINE_BYTES || task.error !== undefined)
       ? `\n\n${reportLink(task.report)}`
       : "")
   );

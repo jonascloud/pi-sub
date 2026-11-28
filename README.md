@@ -14,13 +14,16 @@ pi install git:github.com/jonascloud/pi-sub
 
 Use `/reload` after installation or source changes.
 
-## Subagent model
+## Settings
 
-Run `/sub:model` to see the current selection and choose the model and thinking level for new tasks. To narrow a large catalog, use a filter such as `/sub:model sonnet`. The choice is saved for the Pi profile in `<agent-dir>/pi-sub-model.json` (normally `~/.pi/agent/pi-sub-model.json`). It does not change the parent model.
+Open `/sub:settings` to configure delegation for your Pi profile:
 
-Each new task uses the saved selection immediately, without a reload. Queued tasks and follow-ups keep the model and thinking level assigned at creation. Multiple tasks can run in parallel on the same model. If no model is configured, or the selected execution is unavailable, pi-sub reports an error instead of substituting another model. The parent's model cycling scope does not restrict the picker.
+- **Model** — choose the model and thinking level for new tasks. Existing tasks, including queued tasks and follow-ups, keep their original choice. The picker is independent of the parent model and its cycling scope; delegation requires an explicit, available model.
+- **Max. parallel tasks** — the number of child executions one parent session may run at once (default: 4). Raising it admits waiting work immediately in the current session. Lowering it lets running work finish; no new execution starts until a slot is free.
 
-Upgrading from `piSub.ladder`? Choose your model once with `/sub:model`; the old setting is ignored and can be removed.
+If the session limit differs from the profile limit, `/sub:settings` shows both. Opening or cancelling settings does not apply the profile limit; a session picks up changes saved elsewhere on its next successful `sub_task` call.
+
+Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model and limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration.
 
 ## Parent tools
 
@@ -28,21 +31,18 @@ Upgrading from `piSub.ladder`? Choose your model once with `/sub:model`; the old
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sub_task`    | Start bounded work with a `prompt` and optional `description`. Returns an ID immediately.                                                               |
 | `sub_message` | Send `{ id, message }`. Updates queued input or stops active execution, waits for closure, then continues the same session with the correction. Also answers ready, failed or paused tasks. |
-| `sub_result`  | Inspect `{ id, wait?, timeout?, finish? }`, or page `{ report, offset?, limit? }`. `finish: true` explicitly accepts/removes a ready task.                                                              |
-| `sub_control` | `pause`, `continue` or `stop`, with optional `id`; omit it to control all applicable tasks. Stopping never rolls back side effects.                                                         |
+| `sub_result`  | Inspect `{ ids, wait?, timeout?, finish? }` in input order, or page `{ report, offset?, limit? }`. `finish` accepts the selected tasks as a group.                                                              |
+| `sub_control` | Pause, continue or stop `ids: [a, b]`. Use `all: true` instead to act on all applicable tasks. Stop removes tasks without undoing their work.                                                         |
 
-```text
-sub_task({ prompt: "Inspect the authentication entry points without modifying files.", description: "Review auth" })
-sub_result({ id: "<task-id>", wait: true, timeout: 30 })
-sub_message({ id: "<task-id>", message: "Use the production schema, then continue." })
-sub_result({ id: "<task-id>", finish: true })
-```
+Start with `sub_task` and carry on with independent work. The reply arrives automatically. If the next step depends on several replies, join just those tasks: `sub_result({ ids: [a, b], wait: true })`. For a single task, pass `[a]`. Use distinct IDs. With or without waiting, task results are a list in input order, including for one task. Add `finish: true` only if every selected task can be closed even on failure; acceptance removes all or none.
 
-A wait only observes. It ends with a reply or failure, when its task pauses, at its timeout, or as soon as the user sends a message, so a waiting parent never holds the user back. None of these stops work. Reading a reply does not accept it, and a delivered reply needs no acknowledgement: the task stays open for follow-up until accepted or stopped. Accepted and stopped tasks cannot resume; cached reports survive task removal until eviction or runtime teardown. If acceptance is the first delivery, it includes the result. Otherwise it confirms only the task ID, accepted status and available report ID. `/sub:stop` also names any final report IDs without repeating replies. There are no idempotent task receipts.
+Use `sub_message` for a correction or follow-up in the same session. An unsent follow-up has no answer yet. If the previous execution fails while winding down, the task tells you that the follow-up was not sent. Its report ID points to the previous execution’s error and any partial answer, not an answer to the follow-up.
+
+A wait observes until every selected task is ready or failed, even if some start out queued. A single timeout covers the group (default: 30 seconds). A timeout, any selected task pausing, or user steering returns the current states without stopping work. With `finish: true`, an incomplete group stays open; requesting immediate acceptance of an incomplete group is an error. An unknown or removed ID is an error, not a missing result to skip. Reading a reply does not accept it, and a delivered reply needs no acknowledgement: the task stays open for follow-up until accepted or stopped. Accepted and stopped tasks cannot resume; cached reports survive task removal until eviction or runtime teardown. If acceptance is the first delivery, it includes the result. Otherwise it confirms only the task ID, accepted status and available report ID. `/sub:stop` also names any final report IDs without repeating replies. There are no idempotent task receipts.
 
 Replies and failures arrive on their own. At the next safe turn boundary, or once when the parent is idle, pi-sub batches unannounced ones into one message; a complete tool return already counts as delivery. Each completed execution has an immutable report ID. Serialized reports up to 2 KiB are inline; larger ones include a reference, a response preview of at most 512 bytes and an error preview of at most 240 bytes. A result or batch is at most 8 KiB; an oversized batch is cached as a report with a summary and reference.
 
-Page a report with `sub_result({ report: "<report-id>", offset: 0, limit: 4096 })`. This returns plain text and the next offset without executing a child. Offsets are zero-based UTF-8 byte boundaries; limits are bytes, default 4096, minimum 4 and maximum 4096. The parent runtime has one 16 MiB FIFO cache of UTF-8 report payloads; reads do not refresh it. If FIFO eviction reaches a task’s current report before its first handoff, the cache keeps a temporary disk copy. After handoff or replacement by the task’s next execution, later writes may evict it. An expired reference returns “Report no longer available”. A single report over 16 MiB spills to a private temporary file until runtime teardown. A batch also spills if caching it would evict a report it references; later FIFO eviction is unchanged. The budget excludes JS heap, native history, pending input and journals. Session switch, fork, reload or shutdown tears down the runtime; preserve relevant findings before leaving.
+Page a report with `sub_result({ report: "<report-id>", offset: 0, limit: 4096 })`. This returns plain text and the next offset without executing a child. Offsets are zero-based UTF-8 byte boundaries; limits are bytes, default 4096, minimum 4 and maximum 4096. The parent runtime has one 16 MiB FIFO cache of UTF-8 report payloads; reads do not refresh it. If FIFO eviction reaches a task’s current report before its first handoff, the cache keeps a temporary disk copy. After handoff or replacement by a follow-up, later writes may evict it. An expired reference returns “Report no longer available”. A single report over 16 MiB spills to a private temporary file until runtime teardown. A batch also spills if caching it would evict a report it references; later FIFO eviction is unchanged. The budget excludes JS heap, native history, pending input and journals. Session switch, fork, reload or shutdown tears down the runtime; preserve relevant findings before leaving.
 
 ## Pause and continue
 
@@ -54,17 +54,17 @@ Aborting the parent, for example with Escape, stops only the parent. Children ke
 /sub:stop [task-id]
 ```
 
-No ID means all applicable tasks. `/sub:pause` without an ID stops everything: it pauses every child and aborts the parent. Paused children stay paused until `/sub:continue`, a `sub_control` continue or a message. In RPC, send `prompt("/sub:pause")`.
+For these slash commands, omitting the ID means all applicable tasks. The model tool `sub_control` has no implicit target: the whole selection is checked before any task is changed. `/sub:pause` without an ID stops everything: it pauses every child and aborts the parent. Paused children stay paused until `/sub:continue`, a `sub_control` continue or a message. In RPC, send `prompt("/sub:pause")`.
 
 Pausing terminates the process (SIGTERM, then SIGKILL) and continuation restarts it on the same session. It does not undo writes or external effects.
 
 A failed execution leaves its task open. The parent receives the failure like a reply, and a message continues the session, resending instructions that never reached it. Nothing retries on its own. A lost or corrupt journal can prevent continuation.
 
-Up to four executions run concurrently. Queued, paused and ready tasks hold no process. Shutdown, reload and session replacement close all executions and delete the temporary workspace; reopening a saved conversation starts without tasks.
+Queued, paused and ready tasks hold no process. Shutdown, reload and session replacement close all executions and delete the temporary workspace; reopening a saved conversation starts without tasks.
 
 ## Views and usage
 
-Tool rows and transcript messages show task names, confirmed outcomes and compact previews; expand them for requests, full delivered text, IDs, execution and usage. The widget above the editor shows outstanding work: active and paused tasks, and replies or failures the parent has not seen. Delivered ones fold into a count; the summary shows native `↑input ↓output` tokens of all subagents.
+Grouped results show state counts, task names and reply or error previews, whether requested or delivered automatically. Expand a result for requests, full delivered text, IDs, execution and usage. The widget above the editor shows outstanding work: active and paused tasks, and replies or failures the parent has not seen. Delivered ones fold into a count; the summary shows native `↑input ↓output` tokens of all subagents.
 
 Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of acceptance. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
 

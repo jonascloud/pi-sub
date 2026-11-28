@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
-import type { ModelChoice } from "./models.ts";
+import {
+  DEFAULT_MAX_WORKERS,
+  isWorkerLimit,
+  type ModelChoice,
+} from "./settings.ts";
 import { addUsage, usageDelta } from "./usage.ts";
 import { ReportStore, type ReportRef } from "./report-store.ts";
 import { captureReport, excerpt, oneLine, PREVIEW_BYTES } from "./reports.ts";
@@ -64,6 +68,12 @@ export function isSettled(status: TaskView["status"]): boolean {
   return status === "ready" || status === "failed";
 }
 
+function workerLimit(limit: number): number {
+  if (!isWorkerLimit(limit))
+    throw new RangeError("Worker limit must be a positive safe integer");
+  return limit;
+}
+
 /** A task owns a native session; each admitted execution owns a fresh process. */
 export class Coordinator {
   readonly reports = new ReportStore();
@@ -85,9 +95,18 @@ export class Coordinator {
       onSettled?: () => void;
     } = {},
   ) {
-    this.max = options.maxWorkers ?? 4;
+    this.max = workerLimit(options.maxWorkers ?? DEFAULT_MAX_WORKERS);
     this.factory = options.createWorker ?? createWorker;
     this.onSettled = options.onSettled;
+  }
+  get maxWorkers(): number {
+    return this.max;
+  }
+  /** Changes admission only; existing executions keep their slots until exit. */
+  setMaxWorkers(limit: number): void {
+    const previous = this.max;
+    this.max = workerLimit(limit);
+    if (limit > previous) this.admit();
   }
   subscribe(listener: () => void) {
     this.listeners.add(listener);
@@ -109,6 +128,12 @@ export class Coordinator {
     if (!task) throw new Error(`Unknown task: ${id}`);
     return task;
   }
+  private group(ids: readonly string[]): Task[] {
+    if (!ids.length) throw new Error("Task IDs must not be empty");
+    if (new Set(ids).size !== ids.length)
+      throw new Error("Task IDs must be unique");
+    return ids.map((id) => this.task(id));
+  }
   private view(t: Task, status: TaskView["status"] = t.status): TaskView {
     return {
       id: t.id,
@@ -127,7 +152,8 @@ export class Coordinator {
       elapsedMs:
         t.elapsed +
         (t.activeSince === undefined ? 0 : Date.now() - t.activeSince),
-      response: t.response,
+      // A worker winding down cannot answer the input waiting behind it.
+      response: t.run && t.pending.length ? "" : t.response,
       ...(t.error === undefined ? {} : { error: t.error }),
       ...(t.report === undefined ? {} : { report: { ...t.report } }),
       unsent: t.pending.length,
@@ -140,6 +166,14 @@ export class Coordinator {
       t.activeSince = undefined;
     }
     if (status === "active") t.activeSince ??= Date.now();
+    if (status === "queued") {
+      // A new execution supersedes the current outcome, but not its cached report.
+      if (t.report) this.reports.release(t.report.id);
+      t.response = "";
+      t.error = undefined;
+      t.report = undefined;
+      t.delivered = false;
+    }
     t.status = status;
     this.emit();
   }
@@ -149,6 +183,9 @@ export class Coordinator {
   }
   get(id: string): TaskView {
     return this.view(this.task(id));
+  }
+  getMany(ids: readonly string[]): TaskView[] {
+    return this.group(ids).map((t) => this.view(t));
   }
   summary(): Summary {
     const summary = { ...this.totals };
@@ -224,11 +261,6 @@ export class Coordinator {
         t.pending = [];
         t.run = run;
         t.activity = "";
-        t.response = "";
-        t.error = undefined;
-        if (t.report) this.reports.release(t.report.id); // Superseded without a handoff.
-        t.report = undefined;
-        t.delivered = false;
         this.status(t, "active");
       }
     } finally {
@@ -272,8 +304,8 @@ export class Coordinator {
   private ended(t: Task, run: Execution, report: WorkerReport) {
     t.run = undefined;
     t.activity = "";
-    // The journal's final report, not the bounded streamed preview, is authoritative.
-    t.response = report.text;
+    // Only new input supersedes this run, not replay of its own unsaved input.
+    const superseded = t.pending.length > 0;
     if (report.sessionLost) t.session = "lost";
     else if (report.saved && t.session !== "lost") t.session = "saved";
     if (report.usage) {
@@ -288,9 +320,9 @@ export class Coordinator {
     // An interrupted or failed execution sends again what its session never saved.
     if (!report.inputPersisted && (report.interrupted || report.error))
       t.pending.unshift(run.input);
-    if (report.error)
-      t.error =
-        report.error +
+    const failure =
+      report.error &&
+      report.error +
         (t.session === "lost" ? "; the session cannot continue" : "");
     if (this.disposed) return;
     const stopping = run.intent === "stop";
@@ -303,16 +335,23 @@ export class Coordinator {
         : "ready";
     try {
       const captured = captureReport(
-        this.view(t, stopping ? "stopped" : finalStatus),
+        {
+          ...this.view(t, stopping ? "stopped" : finalStatus),
+          response: report.text,
+          error: failure,
+        },
         this.reports,
       );
-      t.response = captured.response;
-      t.error = captured.error;
+      t.response = superseded ? "" : captured.response;
+      t.error =
+        superseded && failure
+          ? `Follow-up not sent: ${t.session === "lost" ? "the session cannot continue" : "the previous execution failed"}. See the execution report.`
+          : captured.error;
       t.report = captured.report;
     } catch (error) {
-      t.response = excerpt(t.response, PREVIEW_BYTES);
+      t.response = superseded ? "" : excerpt(report.text, PREVIEW_BYTES);
       t.error = excerpt(
-        `Report capture failed: ${String(error)}${t.error ? `; ${t.error}` : ""}`,
+        `${superseded ? "Follow-up not sent. " : ""}Report capture failed: ${String(error)}${failure ? `; ${failure}` : ""}`,
         240,
       );
       t.report = undefined;
@@ -357,41 +396,71 @@ export class Coordinator {
     this.status(t, "queued");
     this.admit();
   }
-  async pause(id: string): Promise<void> {
-    const t = this.task(id);
-    if (t.status === "queued") this.status(t, "paused");
-    else await this.end(t, "pause");
+  /** Resolve the whole selection before an action can change any task. */
+  async control(
+    action: "pause" | "continue" | "stop",
+    target: readonly string[] | "all",
+  ): Promise<TaskView[]> {
+    const tasks =
+      target === "all"
+        ? [...this.tasks.values()].filter(
+            (t) =>
+              action === "stop" ||
+              (action === "continue"
+                ? t.status === "paused"
+                : t.status === "active" || t.status === "queued"),
+          )
+        : this.group(target);
+    if (action === "continue") {
+      for (const t of tasks) {
+        if (t.stopping) throw new Error(`Task is stopping: ${t.id}`);
+        if (t.status !== "paused")
+          throw new Error(`Task is not paused: ${t.id}`);
+      }
+      for (const t of tasks) {
+        if (!t.pending.length) t.pending.push("Continue the task.");
+        this.status(t, "queued");
+      }
+      this.admit();
+    } else if (action === "pause") {
+      await Promise.all(
+        tasks.map((t) =>
+          t.status === "queued"
+            ? this.status(t, "paused")
+            : this.end(t, "pause"),
+        ),
+      );
+    } else {
+      for (const t of tasks) t.stopping = true;
+      await Promise.all(tasks.map((t) => this.end(t, "stop")));
+      this.remove(tasks);
+      return tasks.map((t) => this.view(t, "stopped"));
+    }
+    return tasks.map((t) => this.view(t));
   }
-  continue(id: string): void {
-    const t = this.task(id);
-    if (t.stopping) throw new Error("Task is stopping");
-    if (t.status !== "paused") throw new Error("Task is not paused");
-    if (!t.pending.length) t.pending.push("Continue the task.");
-    this.status(t, "queued");
-    this.admit();
-  }
-  private remove(t: Task) {
-    if (!this.tasks.delete(t.id)) return;
-    this.totals.inputTokens += t.inputTokens;
-    this.totals.outputTokens += t.outputTokens;
+  private remove(tasks: readonly Task[]) {
+    let removed = false;
+    for (const t of tasks) {
+      if (!this.tasks.delete(t.id)) continue;
+      removed = true;
+      this.totals.inputTokens += t.inputTokens;
+      this.totals.outputTokens += t.outputTokens;
+    }
+    if (!removed) return;
     this.emit();
     this.admit();
   }
-  /** Removes a task in any state, ending its execution first. */
-  async stop(id: string): Promise<TaskView> {
-    const t = this.task(id);
-    t.stopping = true;
-    if (t.run) await this.end(t, "stop");
-    this.remove(t);
-    return this.view(t, "stopped");
-  }
-  /** Removes a task whose reply or failure needs no follow-up. */
-  accept(id: string): TaskView {
-    const t = this.task(id);
-    if (!isSettled(t.status))
-      throw new Error(`Cannot accept a ${t.status} task; stop it instead`);
-    this.remove(t);
-    return this.view(t, "accepted");
+  /** Removes the group only if every reply or failure needs no follow-up. */
+  acceptMany(ids: readonly string[]): TaskView[] {
+    const tasks = this.group(ids);
+    const unsettled = tasks.find((t) => !isSettled(t.status));
+    if (unsettled)
+      throw new Error(
+        `Cannot accept a ${unsettled.status} task; stop it instead`,
+      );
+    const accepted = tasks.map((t) => this.view(t, "accepted"));
+    this.remove(tasks);
+    return accepted;
   }
   markDelivered(view: TaskView): void {
     if (view.report) this.reports.release(view.report.id);
@@ -407,13 +476,13 @@ export class Coordinator {
     t.delivered = true;
     this.emit();
   }
-  /** Observes until the task needs a decision: settled, paused or the timeout. */
-  wait(
-    id: string,
+  /** Observes until all tasks settle, any task pauses, or the timeout. */
+  async wait(
+    ids: readonly string[],
     signal?: AbortSignal,
     timeoutMs?: number,
-  ): Promise<TaskView> {
-    this.task(id);
+  ): Promise<TaskView[]> {
+    const tasks = this.group(ids);
     return new Promise((resolve, reject) => {
       const finish = (act: () => void) => {
         unsubscribe();
@@ -421,19 +490,24 @@ export class Coordinator {
         clearTimeout(timer);
         act();
       };
-      const check = () => {
-        const t = this.tasks.get(id);
-        if (!t) finish(() => reject(new Error("Task was stopped")));
-        else if (isSettled(t.status) || t.status === "paused")
-          finish(() => resolve(this.view(t)));
+      const check = (timedOut = false) => {
+        const removed = tasks.find((t) => !this.tasks.has(t.id));
+        if (removed)
+          finish(() => reject(new Error(`Task was removed: ${removed.id}`)));
+        else if (
+          timedOut ||
+          tasks.some((t) => t.status === "paused") ||
+          tasks.every((t) => isSettled(t.status))
+        )
+          finish(() => resolve(tasks.map((t) => this.view(t))));
       };
       const abort = () =>
         finish(() => reject(new DOMException("Wait aborted", "AbortError")));
-      const unsubscribe = this.subscribe(check);
+      const unsubscribe = this.subscribe(() => check());
       const timer =
         timeoutMs === undefined
           ? undefined
-          : setTimeout(() => finish(() => resolve(this.get(id))), timeoutMs);
+          : setTimeout(() => check(true), timeoutMs);
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
       else check();
