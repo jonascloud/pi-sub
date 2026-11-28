@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Coordinator } from "../src/coordinator.ts";
 import { REPORT_CACHE_BYTES } from "../src/report-store.ts";
-import { toolResult } from "../src/reports.ts";
+import { replyBatch, toolResult } from "../src/reports.ts";
 import type {
   Worker,
   WorkerEvent,
@@ -85,7 +85,7 @@ describe("pausing and redirecting", () => {
   it("pausing every task holds queued work too, and each continues on its own", async () => {
     const { c, workers, start } = setup();
     const ids = ["first", "second", "third"].map(start);
-    const pausing = Promise.all(c.list().map((task) => c.pause(task.id)));
+    const pausing = c.control("pause", "all");
     expect(c.get(ids[1]!).status).toBe("paused");
     workers[0]!.close({ interrupted: true });
     await pausing;
@@ -93,8 +93,11 @@ describe("pausing and redirecting", () => {
     for (const id of ids) expect(c.get(id).status).toBe("paused");
     const later = start("later"); // New work is not held back.
     expect(c.get(later).status).toBe("active");
-    for (const id of ids) c.continue(id);
-    expect(() => c.continue(later)).toThrow("not paused");
+    await expect(c.control("continue", [ids[0]!, later])).rejects.toThrow(
+      "not paused",
+    );
+    expect(c.get(ids[0]!).status).toBe("paused");
+    await c.control("continue", ids);
     workers[1]!.close();
     for (let i = 0; i < ids.length; i++) {
       await tick();
@@ -129,40 +132,94 @@ describe("pausing and redirecting", () => {
     },
   );
 
-  it("a pause during a redirect wins and keeps the correction for the continuation", async () => {
+  it("keeps a failed execution's evidence separate from its unsent correction", async () => {
     const { c, workers, start } = setup();
-    const id = start("brief");
+    const id = start("A");
+    const sending = c.message(id, "B");
+    workers[0]!.emit({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "partial A" }],
+      },
+    } as WorkerEvent);
+    expect(c.get(id).response).toBe("");
+    workers[0]!.close({ text: "partial A", error: "A failed" });
+    await sending;
+    const task = c.get(id);
+    expect(task).toMatchObject({
+      status: "failed",
+      unsent: 1,
+      response: "",
+      error: expect.stringContaining("Follow-up not sent"),
+    });
+    const ref = task.report!.id;
+    const handoff = replyBatch([task], c.reports).content;
+    expect(handoff).toContain(ref);
+    expect(handoff).not.toContain("partial A");
+    expect(JSON.parse(c.reports.read(ref).text)).toMatchObject({
+      response: "partial A",
+      error: "A failed",
+    });
+    expect(workers).toHaveLength(1);
+    await c.message(id, "Retry");
+    expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("B\n\nRetry");
+    workers[1]!.close();
+    await c.dispose();
+  });
+
+  it("a pause during redirect holds the correction until explicitly continued", async () => {
+    const { c, workers, start } = setup();
+    const id = start();
     const sending = c.message(id, "correction");
-    const pausing = c.pause(id);
+    const pausing = c.control("pause", [id]);
     workers[0]!.close({ interrupted: true });
     await Promise.all([sending, pausing]);
-    expect(workers).toHaveLength(1);
-    expect(c.get(id)).toMatchObject({ status: "paused", unsent: 1 });
-    c.continue(id);
+    expect(c.get(id)).toMatchObject({
+      status: "paused",
+      response: "",
+      unsent: 1,
+    });
+    await c.control("continue", [id]);
     expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("correction");
     workers[1]!.close();
-    await tick();
     await c.dispose();
   });
 });
 
-describe("failures", () => {
-  it("retries as a first start when no journal was saved", async () => {
-    const { c, workers, start } = setup();
-    const id = start();
-    workers[0]!.close({
-      error: "Spawn failed",
-      saved: false,
-      inputPersisted: false,
-    });
-    await tick();
-    await c.message(id, "Again.");
-    expect(workers[1]!.continues).toBe(false);
-    expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("brief\n\nAgain.");
-    workers[1]!.close();
-    await tick();
-    await c.dispose();
+it("queueing a retry clears the failed outcome but preserves its report and unsaved input", async () => {
+  const { c, workers, start } = setup();
+  const id = start("brief");
+  start("blocker");
+  workers[0]!.close({
+    text: "partial answer",
+    error: "failed",
+    saved: false,
+    inputPersisted: false,
   });
+  const old = (await c.wait([id]))[0]!;
+  c.markDelivered(old);
+  await c.message(id, "Again.");
+  const queued = c.get(id);
+  expect(queued).toMatchObject({
+    status: "queued",
+    response: "",
+    delivered: false,
+    unsent: 2,
+  });
+  expect(queued.error).toBeUndefined();
+  expect(queued.report).toBeUndefined();
+  expect(JSON.parse(c.reports.read(old.report!.id).text)).toMatchObject({
+    response: "partial answer",
+    error: "failed",
+  });
+
+  workers[1]!.close();
+  await tick();
+  expect(workers[2]!.continues).toBe(false);
+  expect(workers[2]!.run).toHaveBeenCalledExactlyOnceWith("brief\n\nAgain.");
+  workers[2]!.close();
+  await c.dispose();
 });
 
 describe("synchronous races", () => {
@@ -194,7 +251,7 @@ describe("synchronous races", () => {
     workers[1]!.close();
     workers[2]!.close();
     await tick();
-    await c.stop(first);
+    await c.control("stop", [first]);
     await c.dispose();
   });
 });
@@ -203,13 +260,10 @@ it("keeps every report readable through its first handoff, even after FIFO displ
   const count = 20;
   const { c, workers, start } = setup(count);
   try {
-    const tasks = await Promise.all(
-      Array.from({ length: count }, (_, i) => {
-        const id = start();
-        workers[i]!.close({ text: "x".repeat(2500) + i });
-        return c.wait(id);
-      }),
-    );
+    const ids = Array.from({ length: count }, () => start());
+    for (const [i, worker] of workers.entries())
+      worker.close({ text: "x".repeat(2500) + i });
+    const tasks = await c.wait(ids);
     const store = c.reports;
     store.put(
       "f".repeat(
@@ -217,9 +271,9 @@ it("keeps every report readable through its first handoff, even after FIFO displ
       ),
     );
     store.put("z"); // FIFO displaces the oldest report before anything has been delivered.
-    tasks[0] = c.accept(tasks[0]!.id);
-    const result = toolResult(tasks, store);
-    for (const task of tasks) c.markDelivered(task);
+    const accepted = c.acceptMany(ids);
+    const result = toolResult(accepted, store);
+    for (const task of accepted) c.markDelivered(task);
     const batch = JSON.parse(result.content[0]!.text).report;
     expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
     expect(store.read(batch.id).text).toContain(tasks[0]!.report!.id);
@@ -268,33 +322,115 @@ describe("usage", () => {
     await tick();
     expect(c.get(id).tokens).toBe(300); // The last confirmed snapshot stands.
     expect(c.drainUsage()).toBeUndefined();
-    await c.stop(id);
+    await c.control("stop", [id]);
     expect(c.summary()).toEqual({ inputTokens: 20, outputTokens: 10 });
     await c.dispose();
   });
 });
 
-describe("waiting observes", () => {
-  it("until the task settles, pauses or the timeout passes, and never changes it", async () => {
+it("a changed limit admits waiting work without preempting active workers", async () => {
+  const { c, workers, start } = setup();
+  start("first");
+  start("second");
+  const third = start("third");
+  c.setMaxWorkers(2);
+  expect(workers).toHaveLength(2);
+  c.setMaxWorkers(1);
+  for (const worker of workers) expect(worker.stop).not.toHaveBeenCalled();
+  workers[0]!.close();
+  await tick();
+  expect(c.get(third).status).toBe("queued");
+  workers[1]!.close();
+  await tick();
+  expect(c.get(third).status).toBe("active");
+  workers[2]!.close();
+  await c.dispose();
+});
+
+describe("task groups", () => {
+  it("observes queued work in caller order, then accepts only the entire settled group", async () => {
     const { c, workers, start } = setup();
-    const id = start();
-    expect(await c.wait(id, undefined, 1)).toMatchObject({ status: "active" });
+    const first = start("first");
+    const second = start("second");
+    const third = start("third");
+    const ids = [third, first, second];
+    const early = c.wait(ids);
+    await c.control("pause", [third]);
+    expect(await early).toMatchObject([
+      { id: third, status: "paused" },
+      { id: first, status: "active" },
+      { id: second, status: "queued" },
+    ]);
+
+    await c.control("continue", [third]);
+    const observed = vi.fn();
+    const settled = c.wait(ids).then((tasks) => {
+      observed();
+      return tasks;
+    });
+    workers[0]!.close();
+    await tick();
+    expect(observed).not.toHaveBeenCalled();
+
+    const notifications = vi.fn(() => c.list());
+    const unsubscribe = c.subscribe(notifications);
+    expect(() => c.acceptMany([first, second, third])).toThrow("Cannot accept");
+    expect(notifications).not.toHaveBeenCalled();
+    expect(c.getMany(ids)).toMatchObject([
+      { id: third, status: "queued" },
+      { id: first, status: "ready" },
+      { id: second, status: "active" },
+    ]);
+
+    workers[1]!.close({ error: "failed" });
+    await tick();
+    expect(observed).not.toHaveBeenCalled();
+    workers[2]!.close();
+    expect(await settled).toMatchObject([
+      { id: third, status: "ready" },
+      { id: first, status: "ready" },
+      { id: second, status: "failed" },
+    ]);
+
+    notifications.mockClear();
+    expect(c.acceptMany(ids)).toMatchObject(
+      ids.map((id) => ({ id, status: "accepted" })),
+    );
+    expect(notifications.mock.results.map(({ value }) => value)).toEqual([[]]);
+    unsubscribe();
+    await c.dispose();
+  });
+
+  it("returns an ordered timeout snapshot and rejects on abort or removal", async () => {
+    const { c, workers, start } = setup();
+    const active = start();
+    const queued = start();
+    const ids = [queued, active];
+    expect(await c.wait(ids, undefined, 1)).toMatchObject([
+      { id: queued, status: "queued" },
+      { id: active, status: "active" },
+    ]);
     const abort = new AbortController();
-    const aborted = c.wait(id, abort.signal);
+    const aborted = c.wait(ids, abort.signal);
     abort.abort();
     await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
 
-    const paused = c.wait(id);
-    const pausing = c.pause(id);
-    workers[0]!.close({ interrupted: true });
-    await pausing;
-    expect(await paused).toMatchObject({ status: "paused" });
-    c.continue(id);
-    const settled = c.wait(id);
-    workers[1]!.close({ error: "failed" });
-    expect(await settled).toMatchObject({ status: "failed" });
-    expect(await c.wait(id)).toMatchObject({ status: "failed" });
+    const removed = expect(c.wait(ids)).rejects.toThrow("Task was removed");
+    await c.control("stop", [queued]);
+    await removed;
+    workers[0]!.close();
+    await c.dispose();
+  });
 
+  it("invalid group membership cannot consume a valid result", async () => {
+    const { c, workers, start } = setup();
+    const id = start();
+    workers[0]!.close();
+    await c.wait([id]);
+    expect(() => c.getMany([])).toThrow("must not be empty");
+    await expect(c.wait([id, id])).rejects.toThrow("must be unique");
+    expect(() => c.acceptMany([id, "missing"])).toThrow("Unknown task");
+    expect(c.get(id).status).toBe("ready");
     await c.dispose();
   });
 });

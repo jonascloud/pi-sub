@@ -13,9 +13,19 @@ const call = (...tools) =>
 const task = (prompt = "Return a test response.", description = "Test task") =>
   fauxToolCall("sub_task", { prompt, description });
 
-function reply({ messages }) {
+async function respond({ messages }, { signal } = {}) {
   const user = messages.findLastIndex((m) => m.role === "user");
   const prompt = contentText(messages[user]?.content ?? "", "");
+  if (child && process.env.WORKER_TEST_CHILD_MARKER)
+    appendFileSync(process.env.WORKER_TEST_CHILD_MARKER, process.pid + "\n");
+  if (child && (process.env.WORKER_TEST_GATE || prompt === "integration:gated"))
+    while (!existsSync("release-child")) await delay(20, undefined, { signal });
+  const crashed = process.env.WORKER_TEST_CRASH_ONCE;
+  if (crashed && !existsSync(crashed)) {
+    writeFileSync(crashed, "crashed");
+    process.exit(42);
+  }
+
   const last = messages
     .slice(user + 1)
     .findLast((m) => m.role === "toolResult");
@@ -58,8 +68,25 @@ function reply({ messages }) {
               limit: 4096,
             }),
           );
+        case "control":
+          return call(
+            fauxToolCall(
+              "sub_control",
+              JSON.parse(prompt.slice("integration:control:".length)),
+            ),
+          );
         case "inspect":
-          return call(fauxToolCall("sub_result", { id: taskId() }));
+          return call(fauxToolCall("sub_result", { ids: [arg ?? taskId()] }));
+        case "finish":
+          return call(
+            fauxToolCall("sub_result", {
+              ids: arg.split(","),
+              finish: true,
+              ...(offset === undefined
+                ? {}
+                : { wait: true, timeout: Number(offset) }),
+            }),
+          );
         case "refine-task":
           return call(
             fauxToolCall("sub_message", {
@@ -70,7 +97,7 @@ function reply({ messages }) {
         case "accept":
           return call(
             fauxToolCall("sub_result", {
-              id: taskId(),
+              ids: [taskId()],
               wait: true,
               timeout: 15,
               finish: true,
@@ -82,6 +109,8 @@ function reply({ messages }) {
         case "read-via-wait":
         case "start":
           return call(task());
+        case "start-gated":
+          return call(task("integration:gated"));
         default:
           throw new Error(`Unknown test scenario: ${scenario}`);
       }
@@ -90,7 +119,7 @@ function reply({ messages }) {
       if (["delegate", "read-via-wait", "failure"].includes(scenario))
         return call(
           fauxToolCall("sub_result", {
-            id: taskId(),
+            ids: [taskId()],
             wait: true,
             timeout: 15,
             finish: scenario === "delegate",
@@ -99,19 +128,6 @@ function reply({ messages }) {
     }
   }
   return fauxAssistantMessage("fake response");
-}
-
-async function respond(context, { signal } = {}) {
-  if (child && process.env.WORKER_TEST_CHILD_MARKER)
-    appendFileSync(process.env.WORKER_TEST_CHILD_MARKER, process.pid + "\n");
-  if (child && process.env.WORKER_TEST_GATE)
-    while (!existsSync("release-child")) await delay(20, undefined, { signal });
-  const crashed = process.env.WORKER_TEST_CRASH_ONCE;
-  if (crashed && !existsSync(crashed)) {
-    writeFileSync(crashed, "crashed");
-    process.exit(42);
-  }
-  return reply(context);
 }
 
 export default function (pi) {

@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
   defineTool,
   type AgentBeforeSettleEvent,
@@ -11,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Coordinator, isSettled, type TaskView } from "./src/coordinator.ts";
-import { configureModel, resolveModel } from "./src/models.ts";
+import { configureSettings, resolveSettings } from "./src/settings.ts";
 import {
   errorResult,
   readReport,
@@ -24,9 +23,14 @@ import { REPORT_READ_BYTES } from "./src/report-store.ts";
 import { renderReplies, taskToolRenderers } from "./src/views.ts";
 import { mountWidget } from "./src/widget.ts";
 
+const taskIds = Type.Array(Type.String({ minLength: 1 }), {
+  minItems: 1,
+  uniqueItems: true,
+});
+
 /** One stable instruction section; replies carry observations, not a manual. */
-const guidance = `Delegate bounded work when it justifies briefing and integration. Give the goal, scope, constraints, success criteria and decisive context. Prefer paths to copied content. Children share files and native instructions, not your conversation or UI.
-Replies may be questions. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
+const guidance = `Delegate bounded work that can proceed independently and is worth the cost of briefing and integration. Give the goal, scope, constraints, success criteria and decisive context. Prefer paths to copied content. Children share files and native instructions, not your conversation or UI. Give overlapping edits to one writer.
+While children run, do useful work that does not depend on their results. When your next decision needs outstanding replies, wait once on those task IDs. Replies arrive automatically and may be questions; combine wait and finish only when no follow-up will be needed, even on failure. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
 Interrupting you leaves children running. Do not resume children the user paused without their direction. Use reports internally; surface only material results, blockers or user decisions. No acknowledgement is needed.`;
 
 const reason = (error: unknown) =>
@@ -108,25 +112,26 @@ export default function piSub(pi: ExtensionAPI): void {
   };
   const failed = (error: unknown) =>
     charged(errorResult(reason(error), coordinator.reports));
-  /** Waits for the task, the timeout or the user, whichever comes first. */
+  /** A steering message releases the whole join without stopping any child. */
   const observe = async (
-    id: string,
+    ids: readonly string[],
     signal: AbortSignal | undefined,
     timeoutMs: number,
   ) => {
-    if (steers && context?.hasPendingMessages()) return coordinator.get(id);
+    if (steers && context?.hasPendingMessages())
+      return coordinator.getMany(ids);
     const yielded = new AbortController();
     waits.add(yielded);
     yieldToSteering();
     try {
       return await coordinator.wait(
-        id,
+        ids,
         signal ? AbortSignal.any([signal, yielded.signal]) : yielded.signal,
         timeoutMs,
       );
     } catch (error) {
       if (yielded.signal.aborted && !signal?.aborted)
-        return coordinator.get(id);
+        return coordinator.getMany(ids);
       throw error;
     } finally {
       waits.delete(yielded);
@@ -152,7 +157,7 @@ export default function piSub(pi: ExtensionAPI): void {
     // Task state never belongs in the cached prompt prefix.
     let section = guidance;
     try {
-      resolveModel(ctx);
+      resolveSettings(ctx);
     } catch (error) {
       section += `\n\nCannot start new subagents: ${reason(error)}`;
     }
@@ -201,25 +206,25 @@ export default function piSub(pi: ExtensionAPI): void {
   pi.on("turn_end", deliverAtBoundary);
   pi.on("agent_before_settle", deliverAtBoundary);
 
-  const all = (status?: TaskView["status"]) =>
-    coordinator
-      .list()
-      .filter((task) => !status || task.status === status)
-      .map((task) => task.id);
-  pi.registerCommand("sub:model", {
-    description:
-      "Choose the model and thinking level for new tasks. Optionally filter by name.",
-    handler: configureModel,
+  pi.registerCommand("sub:settings", {
+    description: "Configure the subagent model and maximum parallel tasks.",
+    handler: (args, ctx) =>
+      configureSettings(args, ctx, coordinator.maxWorkers, (limit) =>
+        coordinator.setMaxWorkers(limit),
+      ),
   });
   pi.registerCommand("sub:pause", {
     description: "Pause one subagent by ID, or all of them and the parent.",
     handler: async (args, ctx) => {
       const id = args.trim();
       try {
-        if (id) return await coordinator.pause(id);
+        if (id) {
+          await coordinator.control("pause", [id]);
+          return;
+        }
         // The one command that stops everything: children, then the parent.
         held = true;
-        const pausing = Promise.all(all().map((id) => coordinator.pause(id)));
+        const pausing = coordinator.control("pause", "all");
         ctx.abort();
         await pausing;
       } catch (error) {
@@ -233,9 +238,11 @@ export default function piSub(pi: ExtensionAPI): void {
       const id = args.trim();
       held = false;
       try {
-        const ids = id ? [id] : all("paused");
-        for (const paused of ids) coordinator.continue(paused);
-        if (!ids.length) notify("No paused tasks.");
+        const resumed = await coordinator.control(
+          "continue",
+          id ? [id] : "all",
+        );
+        if (!resumed.length) notify("No paused tasks.");
       } catch (error) {
         notify(reason(error), "error");
       }
@@ -247,9 +254,7 @@ export default function piSub(pi: ExtensionAPI): void {
     handler: async (args) => {
       const id = args.trim();
       try {
-        const stopped = await Promise.all(
-          (id ? [id] : all()).map((task) => coordinator.stop(task)),
-        );
+        const stopped = await coordinator.control("stop", id ? [id] : "all");
         if (!stopped.length) return notify("No tasks to stop.");
         // The parent learns it without a turn of its own.
         pi.sendMessage(stoppedNotice(stopped, coordinator.reports), {
@@ -269,12 +274,15 @@ export default function piSub(pi: ExtensionAPI): void {
       label: "Subagent",
       exposure: "model-only",
       executionMode: "sequential",
-      description: "Start an asynchronous, self-contained subagent task.",
+      description: "Start a background task and return its ID.",
       parameters: Type.Object(
         {
           prompt: Type.String({ minLength: 1 }),
           description: Type.Optional(
-            Type.String({ description: "Short task label." }),
+            Type.String({
+              description:
+                "Short label naming the work, e.g. 'Check migration paths'.",
+            }),
           ),
         },
         { additionalProperties: false },
@@ -284,7 +292,8 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
-          const execution = resolveModel(ctx);
+          const { execution, maxWorkers } = resolveSettings(ctx);
+          coordinator.setMaxWorkers(maxWorkers);
           const id = coordinator.start({
             prompt: args.prompt,
             description: args.description || args.prompt.slice(0, 80),
@@ -311,7 +320,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Send an answer or correction. Interrupts active work; continues paused and failed tasks.",
+        "Send a follow-up to the same task. Replaces the active run or continues a paused or failed one.",
       parameters: Type.Object(
         { id: Type.String(), message: Type.String({ minLength: 1 }) },
         { additionalProperties: false },
@@ -335,12 +344,14 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Inspect a task by id; wait only observes, finish accepts/removes. Or read a cached report by report ID, without running a model: offset is a UTF-8 byte offset, limit defaults to 4096 bytes. Reports may expire. Results are at most 8 KiB.",
+        "Read selected tasks in ID order, or page a report. wait returns when all have replied or failed, or early on pause, timeout or user steering. finish closes the whole group or none.",
       parameters: Type.Object(
         {
-          id: Type.Optional(Type.String()),
+          ids: Type.Optional(taskIds),
           report: Type.Optional(Type.String()),
-          offset: Type.Optional(Type.Integer({ minimum: 0 })),
+          offset: Type.Optional(
+            Type.Integer({ minimum: 0, description: "UTF-8 byte offset." }),
+          ),
           limit: Type.Optional(
             Type.Integer({ minimum: 4, maximum: REPORT_READ_BYTES }),
           ),
@@ -361,7 +372,7 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (args.report !== undefined) {
             if (
-              args.id !== undefined ||
+              args.ids !== undefined ||
               args.wait !== undefined ||
               args.finish !== undefined ||
               args.timeout !== undefined
@@ -379,21 +390,28 @@ export default function piSub(pi: ExtensionAPI): void {
             );
           }
           if (
-            args.id === undefined ||
+            args.ids === undefined ||
             args.offset !== undefined ||
             args.limit !== undefined
           )
             throw new Error(
-              "Provide a task id, or a report ID with optional offset and limit.",
+              "Provide task IDs in ids, or a report ID with optional offset and limit.",
             );
-          const task = args.wait
-            ? await observe(args.id, signal, (args.timeout ?? 30) * 1000)
-            : coordinator.get(args.id);
-          // A wait that ended early has nothing to accept yet.
+          if (!args.wait)
+            return respond(
+              args.finish
+                ? coordinator.acceptMany(args.ids)
+                : coordinator.getMany(args.ids),
+            );
+          const tasks = await observe(
+            args.ids,
+            signal,
+            (args.timeout ?? 30) * 1000,
+          );
           return respond(
-            args.finish && (isSettled(task.status) || !args.wait)
-              ? coordinator.accept(args.id)
-              : task,
+            args.finish && tasks.every((task) => isSettled(task.status))
+              ? coordinator.acceptMany(args.ids)
+              : tasks,
           );
         } catch (error) {
           return failed(error);
@@ -405,36 +423,31 @@ export default function piSub(pi: ExtensionAPI): void {
     defineTool({
       name: "sub_control",
       ...taskToolRenderers("sub_control"),
-      label: "Control subagent",
+      label: "Control tasks",
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Pause, continue or stop tasks; omit id for all applicable tasks. Stopping never rolls back side effects.",
+        "Pause, continue or stop selected tasks. Specify ids or all: true. Stop removes tasks without undoing their work.",
       parameters: Type.Object(
         {
-          id: Type.Optional(Type.String()),
-          action: StringEnum(["pause", "continue", "stop"] as const),
+          ids: Type.Optional(taskIds),
+          all: Type.Optional(Type.Literal(true)),
+          action: Type.Enum(["pause", "continue", "stop"], { type: "string" }),
         },
         { additionalProperties: false },
       ),
       async execute(_call, args, signal) {
         try {
           signal?.throwIfAborted();
-          const act = async (id: string) => {
-            if (args.action === "stop") return coordinator.stop(id);
-            if (args.action === "pause") await coordinator.pause(id);
-            else coordinator.continue(id);
-            return coordinator.get(id);
-          };
-          return respond(
-            args.id
-              ? await act(args.id)
-              : await Promise.all(
-                  all(args.action === "continue" ? "paused" : undefined).map(
-                    act,
-                  ),
-                ),
-          );
+          const { ids, all } = args;
+          const target =
+            all === undefined
+              ? ids
+              : all === true && ids === undefined
+                ? "all"
+                : undefined;
+          if (!target) throw new Error("Specify either ids or all: true.");
+          return respond(await coordinator.control(args.action, target));
         } catch (error) {
           return failed(error);
         }
