@@ -4,7 +4,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { Coordinator, Summary, TaskView } from "./coordinator.ts";
-import { isSettled } from "./outcome.ts";
 import { taskLabel } from "./ids.ts";
 import { oneLine } from "./reports.ts";
 
@@ -17,9 +16,13 @@ const activityCodes: Partial<Record<TaskView["status"], string>> = {
   queued: "que",
 };
 const code = (task: TaskView) =>
-  task.status === "active"
-    ? task.activity || "thk"
-    : (activityCodes[task.status] ?? "");
+  task.operatorPaused
+    ? task.status === "paused"
+      ? "User pause"
+      : "Held"
+    : task.status === "active"
+      ? task.activity || "thk"
+      : (activityCodes[task.status] ?? "");
 const time = (ms: number) => {
   const s = Math.floor(Math.max(0, ms) / 1000);
   const minutes = `${Math.floor(s / 60) % 60}:${String(s % 60).padStart(2, "0")}`;
@@ -38,23 +41,29 @@ const tokens = (n: number) =>
         : `${(n / 1_000_000).toFixed(1)}M`;
 // What needs the user first when rows are scarce.
 const urgency = (task: TaskView) =>
-  ["question", "failed", "paused"].indexOf(task.status) + 1 || 4;
+  ["question", "failed", "paused"].indexOf(task.status) + 1 ||
+  (task.operatorPaused ? 3 : 4);
 
 /**
  * Outstanding work: unfinished tasks and outcomes the parent has not been
- * handed. Delivered outcomes fold into a count.
+ * handed. Delivered outcomes fold into a count unless the operator holds them.
  */
 export function renderWidget(
-  tasks: readonly TaskView[],
+  open: readonly TaskView[],
   width: number,
   theme: Pick<Theme, "fg" | "bold">,
   summary: Summary,
 ): string[] {
   width = Math.floor(width);
-  if (width < 1 || (!tasks.length && !summary.inputTokens)) return [];
-  const open = tasks.filter(
-    (task) => !task.delivered || !isSettled(task.status),
-  );
+  const { delivered } = summary;
+  if (
+    width < 1 ||
+    (!open.length &&
+      !delivered &&
+      !summary.inputTokens &&
+      !summary.outputTokens)
+  )
+    return [];
   const shown =
     open.length > maxRows
       ? open
@@ -93,7 +102,6 @@ export function renderWidget(
         width,
       ),
     );
-  const delivered = tasks.length - open.length;
   lines.push(
     truncateToWidth(
       theme.fg(
@@ -112,7 +120,10 @@ export function renderWidget(
 
 export function mountWidget(
   ui: ExtensionUIContext,
-  coordinator: Pick<Coordinator, "list" | "running" | "summary" | "subscribe">,
+  coordinator: Pick<
+    Coordinator,
+    "outstanding" | "running" | "summary" | "subscribe"
+  >,
 ): () => void {
   let unmount = () => {};
   ui.setWidget(
@@ -138,7 +149,7 @@ export function mountWidget(
       return {
         render: (width) =>
           renderWidget(
-            coordinator.list(),
+            coordinator.outstanding(),
             width,
             ui.theme,
             coordinator.summary(),

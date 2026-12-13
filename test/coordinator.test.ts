@@ -339,7 +339,7 @@ describe("synchronous races", () => {
       if (
         !added &&
         c
-          .list()
+          .outstanding()
           .some(
             (task) => task.description === "second" && task.status === "active",
           )
@@ -350,9 +350,9 @@ describe("synchronous races", () => {
     });
     start("second");
     expect(workers).toHaveLength(2);
-    expect(c.list().find((task) => task.description === "third")?.status).toBe(
-      "queued",
-    );
+    expect(
+      c.outstanding().find((task) => task.description === "third")?.status,
+    ).toBe("queued");
     workers[0]!.close();
     await tick();
     expect(workers).toHaveLength(3);
@@ -417,6 +417,44 @@ it("notifies only on visible activity changes, not repeated stream deltas", asyn
   await c.dispose();
 });
 
+it("folds delivered sessions out of live work until a message or an operator hold", async () => {
+  const { c, workers, start } = setup();
+  const ids = Array.from({ length: 100 }, () => start());
+  for (const [i, id] of ids.entries()) {
+    workers[i]!.close({ usage: usage(1, 2) });
+    await c.wait([id]);
+    expect(c.inbox().map((t) => t.id)).toEqual([id]);
+    receive(c);
+  }
+  expect(c.outstanding()).toEqual([]);
+  expect(c.summary()).toEqual({
+    delivered: 100,
+    inputTokens: 100,
+    outputTokens: 200,
+  });
+  const [a, b] = ids;
+  await c.control("pause", [a], "operator");
+  await c.message(b, "follow up");
+  expect(c.outstanding()).toMatchObject([
+    { id: a, operatorPaused: true },
+    { id: b, status: "active" },
+  ]);
+  expect(c.inbox()).toEqual([]);
+  expect(c.summary().delivered).toBe(98);
+  await c.control("continue", "all", "operator");
+  workers.at(-1)!.close({ usage: usage(4, 5) });
+  await c.wait([b]);
+  receive(c);
+  expect(c.outstanding()).toEqual([]);
+  c.acceptMany([a, b]);
+  expect(c.summary()).toEqual({
+    delivered: 98,
+    inputTokens: 103,
+    outputTokens: 203,
+  });
+  await c.dispose();
+});
+
 describe("usage", () => {
   it("charges the growth of each session snapshot once and keeps totals of removed tasks", async () => {
     const { c, workers, start } = setup();
@@ -431,7 +469,11 @@ describe("usage", () => {
       },
     } as unknown as WorkerEvent);
     expect(c.get(id)).toMatchObject({ response: "streamed", tokens: 100 });
-    expect(c.summary()).toEqual({ inputTokens: 10, outputTokens: 2 });
+    expect(c.summary()).toEqual({
+      inputTokens: 10,
+      outputTokens: 2,
+      delivered: 0,
+    });
     expect(c.drainUsage()).toBeUndefined(); // Streamed counts are not confirmed.
     workers[0]!.close({ usage: usage(12, 3, 185) });
     await tick();
@@ -452,7 +494,11 @@ describe("usage", () => {
     expect(c.drainUsage()).toBeUndefined();
     receive(c);
     await c.control("stop", [id]);
-    expect(c.summary()).toEqual({ inputTokens: 20, outputTokens: 10 });
+    expect(c.summary()).toEqual({
+      inputTokens: 20,
+      outputTokens: 10,
+      delivered: 0,
+    });
     await c.dispose();
   });
 });
@@ -501,7 +547,7 @@ describe("task groups", () => {
     await tick();
     expect(observed).not.toHaveBeenCalled();
 
-    const notifications = vi.fn(() => c.list());
+    const notifications = vi.fn(() => c.outstanding());
     const unsubscribe = c.subscribe(notifications);
     expect(() => c.acceptMany([second, first, third])).toThrow("Cannot accept");
     expect(notifications).not.toHaveBeenCalled();

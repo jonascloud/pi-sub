@@ -86,7 +86,7 @@ Only active tasks hold a process. Finish and stop remove the task and discard it
 
 ## Views and usage
 
-The UI labels tasks by creation number (e.g. `#2`). Use the full ID from the expanded view for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks. The widget above the editor shows outstanding work: active and paused tasks, and replies or failures the parent has not seen. Delivered ones fold into a count; the summary shows native `↑input ↓output` tokens of all subagents.
+The UI labels tasks by creation number (e.g. `#2`). Use the full ID from the expanded view for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks. The widget above the editor shows queued, active and paused work, operator holds and outcomes awaiting delivery. Delivered conversations without a hold fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
 
 Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of acceptance. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
 

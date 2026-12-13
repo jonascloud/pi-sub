@@ -53,6 +53,7 @@ export interface TaskView {
   operatorPaused?: boolean;
 }
 export interface Summary {
+  delivered: number;
   inputTokens: number;
   outputTokens: number;
 }
@@ -111,12 +112,15 @@ function workerLimit(limit: number): number {
 export class Coordinator {
   readonly reports = new ReportStore();
   private readonly nextId = idSequence("t");
-  private tasks = new Map<string, Task>();
+  private readonly tasks = new Map<string, Task>();
+  // Delivered conversations stay addressable without participating in
+  // admission, boundary checks or rendering. Operator holds stay visible.
+  private readonly live = new Set<Task>();
   private turn = Symbol();
   private active = 0;
   private joins = new Set<() => void>();
   private usage?: Usage;
-  private totals: Summary = { inputTokens: 0, outputTokens: 0 };
+  private totals = { inputTokens: 0, outputTokens: 0 };
   private listeners = new Set<() => void>();
   private disposed = false;
   private admitting = false;
@@ -212,18 +216,21 @@ export class Coordinator {
     if ("report" in t.state && t.state.report)
       this.reports.release(t.state.report.id);
     t.state = { status: "queued" };
+    this.live.add(t);
   }
-  /** New outcomes in creation order; do not materialize every old task at every boundary. */
+  private fold(t: Task) {
+    if (!t.operatorPaused && "delivered" in t.state && t.state.delivered)
+      this.live.delete(t);
+  }
   inbox(): TaskView[] {
     const tasks: TaskView[] = [];
-    for (const t of this.tasks.values()) {
+    for (const t of this.live) {
       if (isUpdate(t.state)) tasks.push(this.view(t));
     }
     return tasks;
   }
-  /** Tasks in creation order. */
-  list(): TaskView[] {
-    return [...this.tasks.values()].map((t) => this.view(t));
+  outstanding(): TaskView[] {
+    return Array.from(this.live, (t) => this.view(t));
   }
   get(id: string): TaskView {
     return this.view(this.task(id));
@@ -232,12 +239,13 @@ export class Coordinator {
     return this.group(ids).map((t) => this.view(t));
   }
   summary(): Summary {
-    const summary = { ...this.totals };
-    for (const t of this.tasks.values()) {
-      summary.inputTokens += t.inputTokens;
-      summary.outputTokens += t.outputTokens;
-    }
-    return summary;
+    return { ...this.totals, delivered: this.tasks.size - this.live.size };
+  }
+  private setTokens(t: Task, input: number, output: number) {
+    this.totals.inputTokens += input - t.inputTokens;
+    this.totals.outputTokens += output - t.outputTokens;
+    t.inputTokens = input;
+    t.outputTokens = output;
   }
   start(request: {
     prompt: string;
@@ -250,7 +258,7 @@ export class Coordinator {
       throw new Error("Task prompt must not be empty");
     const limit = workerLimit(request.maxWorkers ?? this.max);
     const id = this.nextId();
-    this.tasks.set(id, {
+    const task: Task = {
       id,
       description: oneLine(request.description),
       sessionFile: resolve(
@@ -268,14 +276,16 @@ export class Coordinator {
       outputTokens: 0,
       session: "new",
       elapsed: 0,
-    });
+    };
+    this.tasks.set(id, task);
+    this.live.add(task);
     this.max = limit;
     this.emit();
     this.admit();
     return id;
   }
   private nextQueued() {
-    for (const task of this.tasks.values())
+    for (const task of this.live)
       if (task.state.status === "queued" && !task.stopping) return task;
   }
   private admit() {
@@ -347,8 +357,12 @@ export class Coordinator {
       const draft = text ? excerpt(text, PREVIEW_BYTES) : run.draft;
       const { usage } = event.message;
       t.tokens += usage?.totalTokens ?? 0;
-      t.inputTokens += usage?.input ?? 0;
-      t.outputTokens += usage?.output ?? 0;
+      if (usage)
+        this.setTokens(
+          t,
+          t.inputTokens + usage.input,
+          t.outputTokens + usage.output,
+        );
       if (
         (!t.pending.length && draft !== run.draft) ||
         usage?.input ||
@@ -376,8 +390,7 @@ export class Coordinator {
       this.usage = addUsage(this.usage, usageDelta(report.usage, t.usage));
       t.usage = report.usage;
       t.tokens = report.usage.totalTokens;
-      t.inputTokens = report.usage.input;
-      t.outputTokens = report.usage.output;
+      this.setTokens(t, report.usage.input, report.usage.output);
     }
     // An interrupted or failed execution sends again what its session never saved.
     if (!report.inputPersisted && (report.interrupted || report.error))
@@ -494,18 +507,19 @@ export class Coordinator {
     const operator = by === "operator";
     const tasks =
       target === "all"
-        ? [...this.tasks.values()].filter((t) => {
-            if (action === "stop") return true;
-            if (action === "continue")
+        ? action === "stop"
+          ? [...this.tasks.values()]
+          : [...this.live].filter((t) => {
+              if (action === "continue")
+                return (
+                  t.state.status === "paused" || (operator && t.operatorPaused)
+                );
               return (
-                t.state.status === "paused" || (operator && t.operatorPaused)
+                t.state.status === "active" ||
+                t.state.status === "queued" ||
+                (operator && t.state.status === "paused")
               );
-            return (
-              t.state.status === "active" ||
-              t.state.status === "queued" ||
-              (operator && t.state.status === "paused")
-            );
-          })
+            })
         : this.group(target);
     if (!operator && action !== "pause")
       for (const t of tasks) this.requireDecision(t);
@@ -521,7 +535,10 @@ export class Coordinator {
       for (const t of tasks) {
         delete t.operatorPaused;
         // Releasing a hold on a completed task is not a request to retry it.
-        if (t.state.status !== "paused") continue;
+        if (t.state.status !== "paused") {
+          this.fold(t);
+          continue;
+        }
         if (!t.pending.length) t.pending.push("Continue the task.");
         this.queue(t);
       }
@@ -529,7 +546,10 @@ export class Coordinator {
       this.admit();
     } else if (action === "pause") {
       const pausing = tasks.map((t) => {
-        if (operator) t.operatorPaused = true;
+        if (operator) {
+          t.operatorPaused = true;
+          this.live.add(t);
+        }
         if (t.state.status !== "queued") return this.end(t, "pause");
         t.state = { status: "paused", response: "", delivered: false };
       });
@@ -554,8 +574,7 @@ export class Coordinator {
         // A task may never have written a journal. The private workspace
         // is removed at shutdown even when an individual unlink fails.
       }
-      this.totals.inputTokens += t.inputTokens;
-      this.totals.outputTokens += t.outputTokens;
+      this.live.delete(t);
     }
     if (!removed) return;
     this.emit(true);
@@ -584,6 +603,7 @@ export class Coordinator {
       const task = this.tasks.get(view.id);
       if (!outcome || task?.state !== outcome || !isUpdate(outcome)) continue;
       task.state = { ...outcome, delivered: this.turn };
+      this.fold(task);
       changed = true;
     }
     if (changed) this.emit();
@@ -638,7 +658,8 @@ export class Coordinator {
   }
   async dispose(): Promise<void> {
     this.disposed = true;
-    await Promise.all([...this.tasks.values()].map((t) => this.end(t, "stop")));
+    await Promise.all(Array.from(this.live, (t) => this.end(t, "stop")));
+    this.live.clear();
     this.tasks.clear();
     this.reports.dispose();
     this.usage = undefined;

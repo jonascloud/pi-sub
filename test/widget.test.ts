@@ -21,23 +21,37 @@ const task = (fields: Partial<TaskView> = {}) =>
     response: "",
     ...fields,
   });
-const render = (tasks: TaskView[], width = 80, inputTokens = 12345) =>
-  renderWidget(tasks, width, theme, { inputTokens, outputTokens: 678 });
+const render = (tasks: TaskView[], width = 80, delivered = 0) =>
+  renderWidget(tasks, width, theme, {
+    inputTokens: 12345,
+    outputTokens: 678,
+    delivered,
+  });
 
 test("delivered work is folded away while outstanding replies remain visible", () => {
-  const text = render([
-    task({ status: "ready", response: "Important answer" }),
-    ...(["queued", "paused", "active"] as const).map((status) =>
-      task({ status, description: `${status} continuation`, delivered: true }),
-    ),
-    ...(["ready", "question", "failed"] as const).map((status) =>
-      task({ status, description: "Already delivered", delivered: true }),
-    ),
-  ]).join("\n");
+  const text = render(
+    [
+      task({ status: "ready", response: "Important answer" }),
+      ...(["queued", "paused", "active"] as const).map((status) =>
+        task({
+          status,
+          description: `${status} continuation`,
+          delivered: true,
+        }),
+      ),
+      task({
+        status: "paused",
+        description: "operator hold",
+        operatorPaused: true,
+      }),
+    ],
+    80,
+    3,
+  ).join("\n");
   expect(text).toContain("Important answer");
   for (const status of ["queued", "paused", "active"])
     expect(text).toContain(`${status} continuation`);
-  expect(text).not.toContain("Already delivered");
+  expect(text).toMatch(/User pause .*operator hold/);
   expect(text).toContain("3 delivered");
 });
 
@@ -100,13 +114,13 @@ test("widget notifications and clock ticks request renders without listing tasks
       );
     },
   } as ExtensionUIContext;
-  const list = vi.fn(() => [task()]);
+  const outstanding = vi.fn(() => [task()]);
   const unsubscribe = vi.fn();
   let notify!: () => void;
   const coordinator = {
-    list,
+    outstanding,
     running: true,
-    summary: () => ({ inputTokens: 0, outputTokens: 0 }),
+    summary: () => ({ inputTokens: 0, outputTokens: 0, delivered: 0 }),
     subscribe(listener: () => void) {
       notify = listener;
       return unsubscribe;
@@ -120,9 +134,9 @@ test("widget notifications and clock ticks request renders without listing tasks
   notify();
   vi.advanceTimersByTime(1000);
   expect(requestRender).toHaveBeenCalledTimes(2);
-  expect(list).not.toHaveBeenCalled();
+  expect(outstanding).not.toHaveBeenCalled();
   component!.render(80);
-  expect(list).toHaveBeenCalledOnce();
+  expect(outstanding).toHaveBeenCalledOnce();
   unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
 });
