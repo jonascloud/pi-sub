@@ -28,7 +28,7 @@ Keep guidance in a stable system-prompt section and operation-specific tool cont
 
 Task and report IDs use a random decimal namespace and a local sequence. This keeps repeated references compact and makes accidental reuse across runtime changes unlikely. The UI shows the task sequence, not a shared prefix. Only the full ID addresses a task.
 
-Render compact diagnostics from the same handoff as the model result. Expansion shows the delivered text and metadata; details never archive another full copy or pending instructions. The widget shows outstanding work, prioritizing new questions, failures and pauses. Delivery folds an outcome into a count. Rendering neither acknowledges nor accepts work. Streamed activity changes can refresh the widget without evaluating joins.
+Derive at most eight task diagnostics from the handoff, even if thousands of short states fit in the model envelope. Count all statuses; prioritize new questions, failures and answers in previews, without reordering the model payload. Expansion renders known payloads as multiline replies and preserves unrecognized text. Details never archive another full copy or pending instructions. The widget shows outstanding work, prioritizing new questions, failures and pauses. Delivery folds an outcome into a count. Rendering neither acknowledges nor accepts work. Streamed activity changes can refresh the widget without evaluating joins.
 
 ## Native boundaries
 

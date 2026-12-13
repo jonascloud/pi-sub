@@ -1,3 +1,5 @@
+import { Type } from "typebox";
+import { Check } from "typebox/value";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { interrupts, isUpdate } from "./outcome.ts";
 import type { TaskView } from "./coordinator.ts";
@@ -280,15 +282,99 @@ export function reportLink(report: ReportRef): string {
   return `Report: ${report.id} (${report.bytes} bytes)${report.file ? ` · ${report.file}` : ""}`;
 }
 
-function replyText(task: TaskView) {
-  const { id, response, error, report, unsent } = update(task);
-  const header = `Subagent ${id} (${oneLine(task.description)})`;
+// Expansion reads persisted handoffs, including ones produced by other versions.
+// Only render known shapes; never silently drop fields we don't understand.
+const closed = { additionalProperties: false };
+const reportRef = Type.Object(
+  {
+    id: Type.String(),
+    bytes: Type.Number(),
+    file: Type.Optional(Type.String()),
+  },
+  closed,
+);
+const row = Type.Object(
+  {
+    id: Type.String(),
+    status: Type.Optional(Type.String()),
+    description: Type.Optional(Type.String()),
+    response: Type.Optional(Type.String()),
+    error: Type.Optional(Type.String()),
+    unsent: Type.Optional(Type.Number()),
+    delivered: Type.Optional(Type.Boolean()),
+    operatorPaused: Type.Optional(Type.Boolean()),
+    report: Type.Optional(reportRef),
+  },
+  closed,
+);
+const rows = Type.Array(row);
+const holds = Type.Optional(Type.Array(Type.String()));
+const wait = Type.Object(
+  {
+    states: Type.Array(Type.String()),
+    updates: rows,
+    operatorPaused: holds,
+  },
+  closed,
+);
+const overview = Type.Object(
+  {
+    summary: Type.String(),
+    report: reportRef,
+    operatorPaused: holds,
+    attentionCount: Type.Optional(Type.Number()),
+    attention: Type.Optional(rows),
+  },
+  closed,
+);
+
+export function deliveryText(text: string): string {
+  if (!text.startsWith("[") && !text.startsWith("{")) return text;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (Check(row, value)) return replyText(value);
+  if (Check(rows, value)) return value.map(replyText).join("\n\n");
+  if (!Check(wait, value) && !Check(overview, value)) return text;
+
+  const held = value.operatorPaused?.length
+    ? `Held by operator: ${value.operatorPaused.join(", ")}`
+    : undefined;
+  const lines =
+    "states" in value
+      ? [
+          `States (in request order): ${value.states.join(", ")}`,
+          held,
+          value.updates.length ? "Updates:" : "No new updates.",
+          ...value.updates.map(replyText),
+        ]
+      : [
+          value.summary,
+          held,
+          value.attentionCount &&
+            `New questions and failures: ${value.attentionCount}`,
+          ...(value.attention ?? []).map(replyText),
+          reportLink(value.report),
+        ];
+  return lines.filter(Boolean).join("\n\n");
+}
+
+/** Plain text for automatic messages and expanded tool results alike. */
+function replyText(task: Type.Static<typeof row>) {
+  const { id, response, error, report, unsent, description, status } = task;
+  const header = `Subagent ${id}${description ? ` (${oneLine(description)})` : ""}${status ? ` · ${status}` : ""}`;
   const body =
     error === undefined
-      ? `${header}\n${response}`
-      : `${header} failed\n${error}${response ? `\n\nLast response:\n${response}` : ""}`;
+      ? response
+        ? `${header}\n${response}`
+        : header
+      : `${header}${status ? "" : " failed"}\n${error}${response ? `\n\nLast response:\n${response}` : ""}`;
   return [
     body,
+    task.delivered ? "Previously delivered" : "",
     task.operatorPaused ? `Subagent ${id} is held by the operator.` : "",
     unsent ? `Unsent instructions: ${unsent}` : "",
     report ? reportLink(report) : "",
@@ -302,7 +388,15 @@ export function replyBatch(tasks: readonly TaskView[], store: ReportStore) {
     customType: "pi-sub:response",
     display: true,
     ...taskHandoff(
-      tasks.map(replyText).join("\n\n"),
+      tasks
+        .map((task) =>
+          replyText({
+            ...update(task),
+            description: task.description,
+            operatorPaused: task.operatorPaused,
+          }),
+        )
+        .join("\n\n"),
       tasks,
       store,
       "subagent replies",

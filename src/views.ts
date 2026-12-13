@@ -9,6 +9,7 @@ import {
   countStatuses,
   oneLine,
   reportLink,
+  deliveryText,
   sanitize,
   type TaskDetails,
 } from "./reports.ts";
@@ -102,7 +103,12 @@ function wrapped(text: string, pad: number): Component {
 
 function taskTitle(task: TaskDetails): Line {
   return {
-    text: [labels[task.status] ?? "Task", taskLabel(task.id), task.description]
+    text: [
+      labels[task.status] ?? "Task",
+      taskLabel(task.id),
+      task.operatorPaused ? "Held by operator" : undefined,
+      task.description,
+    ]
       .filter(Boolean)
       .join(" · "),
     style: task.status === "question" ? "accent" : "title",
@@ -161,7 +167,9 @@ function groupLines(
           },
         ]
       : []),
-    ...(report ? [{ text: reportLink(report), style: "muted" as const }] : []),
+    ...(report && !expanded
+      ? [{ text: reportLink(report), style: "muted" as const }]
+      : []),
   ];
 }
 
@@ -191,7 +199,7 @@ function renderDelivery(
 ): Component {
   const group = taskGroup(details);
   const lines = groupLines(group, expanded);
-  if (!expanded && !isError && (lines.length || group.tasks))
+  if (!expanded && !isError && group.tasks)
     return rows(
       lines.length ? lines : [{ text: "No tasks", style: "muted" }],
       theme,
@@ -205,12 +213,19 @@ function renderDelivery(
           .flatMap((part) => (part.type === "text" ? [part.text] : []))
           .join("\n");
   if (expanded) {
+    const body = group.tasks || group.report ? deliveryText(text) : text;
     const metadata = lines.map((line) => line.text).join("\n");
-    return wrapped([text, metadata].filter(Boolean).join("\n\n"), outputPad);
+    return wrapped(
+      [body, metadata].filter(Boolean).join("\n\n") || "No tasks",
+      outputPad,
+    );
   }
   return rows(
     [
-      { text: oneLine(text) || "No tasks", style: isError ? "error" : "muted" },
+      {
+        text: oneLine(text) || "No tasks",
+        style: isError ? "error" : "muted",
+      },
       ...lines,
     ],
     theme,

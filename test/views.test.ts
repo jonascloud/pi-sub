@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { first, second, task } from "./fixtures/task.ts";
 import { ReportStore } from "../src/report-store.ts";
-import { prepareToolResult, replyBatch } from "../src/reports.ts";
+import { prepareToolResult, readReport, replyBatch } from "../src/reports.ts";
 import { renderReplies, taskToolRenderers } from "../src/views.ts";
 
 const theme = {
@@ -115,7 +115,21 @@ test.for([false, true])(
       const expanded = render(true, 8192)
         .map((line) => line.trimEnd())
         .join("\n");
-      expect(expanded.startsWith(`${wire}\n\n`)).toBe(true);
+      if (oversized) {
+        expect(expanded).toContain("New questions and failures: 2");
+        expect(expanded).toContain(`Subagent ${second}\nWhich scope?`);
+      } else {
+        expect(expanded).toContain("Subagent verify");
+        expect(expanded).toContain("A real error\n");
+        expect(expanded).toContain("Last response:\nPartial answer");
+        if (typeof wire === "string" && wire.startsWith("{")) {
+          expect(expanded).toContain(
+            "States (in request order): ready, question, failed, active, stopped",
+          );
+        } else {
+          expect(expanded.startsWith(`${wire}\n\n`)).toBe(true);
+        }
+      }
       expect(expanded).toContain(`Question · #2 · Scope\nID: ${second}`);
       expect(expanded).toContain("4 tokens");
       expect(expanded).toContain("Unsent instructions: 1");
@@ -131,18 +145,97 @@ test.for([false, true])(
   },
 );
 
-test("tool expansion sanitizes and wraps the wire text without interpreting it", () => {
-  const text =
-    '\x1b[31m{"response":"A\\nB","extra":"' + "x".repeat(100) + '"}\x1b[0m';
-  const lines = toolView(
-    { content: [{ type: "text", text }], details: {} },
-    true,
-    20,
+test("inline tool deliveries expand decoded multiline text and distinguish operator holds", ({
+  onTestFinished,
+}) => {
+  const store = new ReportStore();
+  onTestFinished(() => store.dispose());
+  const held = task({
+    id: "held",
+    status: "failed",
+    operatorPaused: true,
+    response: 'First "quote"\nSecond \\path\n\x1b[31mThird\x1b[0m\x07',
+    error: "Evidence\nDetails",
+    report: store.put("Full evidence"),
+    unsent: 2,
+  });
+  const paused = task({
+    id: "model",
+    status: "paused",
+    description: "Rethink",
+  });
+  for (const mode of ["inspect", "wait"] as const) {
+    const result = prepareToolResult([held, paused], store, mode).result;
+    const collapsed = toolView(result).join("\n");
+    expect(collapsed).toContain("Failed · held · Held by operator");
+    expect(collapsed).toContain("Paused · model · Rethink");
+    const expanded = toolView(result, true)
+      .map((line) => line.trimEnd())
+      .join("\n");
+    expect(expanded).toContain(
+      'Evidence\nDetails\n\nLast response:\nFirst "quote"\nSecond \\path\nThird',
+    );
+    expect(expanded).toContain("Unsent instructions: 2");
+    expect(expanded).toContain(`Report: ${held.report!.id}`);
+    expect(expanded).not.toMatch(/[\x07\x1b]|\\u00/);
+    expect(result.details.tasks[0]!.preview).not.toContain("\n");
+  }
+  expect(messageView(replyBatch([held], store)).join("\n")).toContain(
+    "Held by operator",
   );
-  expect(lines.every((line) => line.length <= 20)).toBe(true);
-  expect(lines.map((line) => line.trimEnd()).join("")).toBe(
-    text.replace(/\x1b\[\d+m/g, ""),
+});
+
+test("collapsed rows stay bounded even when every task fits on the wire", ({
+  onTestFinished,
+}) => {
+  const store = new ReportStore();
+  onTestFinished(() => store.dispose());
+  const tasks = [
+    ...Array.from({ length: 10 }, (_, i) =>
+      task({ id: `old-${i}`, status: "ready", delivered: true }),
+    ),
+    task({ id: second, status: "ready", response: "New answer" }),
+  ];
+  const result = prepareToolResult(tasks, store, "wait").result;
+  expect(result.details.report).toBeUndefined();
+  const collapsed = toolView(result);
+  expect(collapsed[0]).toBe("11 tasks · 11 ready");
+  expect(collapsed.filter((line) => line.startsWith("Ready ·"))).toHaveLength(
+    8,
   );
+  expect(collapsed).toContain("New answer");
+  expect(collapsed).toContain("Showing 8 of 11 tasks");
+  expect(toolView(result, true).join("\n")).toContain(`ID: ${second}`);
+});
+
+test("report pages retain their own text format", ({ onTestFinished }) => {
+  const store = new ReportStore();
+  onTestFinished(() => store.dispose());
+  const { id } = store.put('{"response":"One\\nTwo"}\nSecond line');
+  const page = readReport(store, id);
+  expect(toolView(page)[0]).toContain(`Report ${id} · byte 0`);
+  expect(
+    toolView(page, true)
+      .map((line) => line.trimEnd())
+      .join("\n"),
+  ).toContain('{"response":"One\\nTwo"}\nSecond line');
+});
+
+test("tool expansion sanitizes and wraps unrecognized text without interpreting it", () => {
+  const text = JSON.stringify({
+    id: "unknown",
+    response: "A\nB",
+    extra: "x".repeat(100),
+  });
+  for (const input of [text, `\x1b[31m${text}\x1b[0m`]) {
+    const lines = toolView(
+      { content: [{ type: "text", text: input }], details: { tasks: [] } },
+      true,
+      20,
+    );
+    expect(lines.every((line) => line.length <= 20)).toBe(true);
+    expect(lines.map((line) => line.trimEnd()).join("")).toBe(text);
+  }
 });
 
 test("requests distinguish same-runtime tasks and name one result action", () => {
