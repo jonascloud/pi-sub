@@ -151,6 +151,29 @@ emit({type:'agent_settled'}); setInterval(()=>{},1000);
   },
 );
 
+test.each([false, true])(
+  "stopping at native retry backoff follows the journal (attempt omitted: %s)",
+  async (omitted) => {
+    const { worker } = await setup(`
+append(entry('u',user));
+append({...entry('a',{...assistant,stopReason:'error',errorMessage:'429 rate limit'}),parentId:'u'});
+${omitted ? "append({type:'context_edit',id:'e',parentId:'a',timestamp:new Date().toISOString(),targetId:'a',replacement:null});" : ""}
+emit({type:'auto_retry_start'}); setInterval(()=>{},1000);
+`);
+    const retry = nextEvent(worker, "auto_retry_start");
+    const running = worker.run("hello");
+    await retry;
+    await worker.stop();
+    const report = await running;
+    expect(report).toMatchObject({
+      interrupted: omitted,
+      inputPersisted: true,
+      saved: true,
+    });
+    expect(report.error).toBe(omitted ? undefined : "429 rate limit");
+  },
+);
+
 test("a descendant holding pipes cannot keep an exited execution open or turn its reply into an interruption", async () => {
   const { worker } = await setup(`
 append(entry('u',user)); append(entry('a',assistant));

@@ -123,6 +123,38 @@ describe("parent decisions", () => {
     },
   );
 
+  it("a parent stop cancels work but preserves outcomes that won the race", async () => {
+    const { c, workers, start } = setup(3);
+    const ids = ["interrupt", "reply", "failure", "queued"].map(start);
+    const stopping = c.control("stop", ids);
+    await expect(c.control("pause", [ids[0]], "operator")).rejects.toThrow(
+      "stopping",
+    );
+    workers[0].close({ interrupted: true });
+    workers[1].close({ text: "NEEDS_INPUT: Which API?" });
+    workers[2].close({ error: "failed" });
+    const views = await stopping;
+    expect(views.map((t) => t.status)).toEqual([
+      "stopped",
+      "question",
+      "failed",
+      "stopped",
+    ]);
+    expect(c.inbox().map((t) => t.id)).toEqual(ids.slice(1, 3));
+    c.markDelivered(views);
+    expect(c.inbox()).toEqual([]);
+    c.beginTurn();
+    await c.message(ids[1], "answer");
+    const discard = c.control("stop", "all", "operator");
+    workers[3].close();
+    expect((await discard).map((t) => t.status)).toEqual([
+      "stopped",
+      "stopped",
+    ]);
+    expect(() => c.get(ids[1])).toThrow("Unknown task");
+    await c.dispose();
+  });
+
   it("preserves a completed reply even when its process is still winding down", async () => {
     const { c, workers, start } = setup();
     const id = start();

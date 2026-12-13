@@ -2,7 +2,7 @@
 
 A small coordinator for native [Pi](https://pi.dev) subagents. Pi owns conversation history, tools, compaction and retries; pi-sub owns subagent model selection, task and process lifetime, and compact presentation.
 
-A **task** owns a native Pi session. Each **execution** is a fresh `pi --mode json --print` process on that session. A reply may be a question, and an execution may fail: a follow-up continues the session either way, and explicit acceptance removes the task. Only active tasks hold a process.
+A **task** owns a native Pi session. Each **execution** is a fresh `pi --mode json --print` process on that session. A reply, a question or a failure ends the execution, not the conversation. Follow up by task ID without starting over. Only active tasks hold a process.
 
 ## Install
 
@@ -32,7 +32,7 @@ Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model
 | `sub_task` | Start work with `prompt` and an optional `description`. Returns the task ID and state immediately. |
 | `sub_message` | Send `{ id, message }` to the same session. A correction replaces active work after its process closes. |
 | `sub_result` | Inspect, wait, finish or read a report. |
-| `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop removes tasks without undoing their work. |
+| `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop discards tasks without undoing their work. New outcomes that beat a stop remain available. |
 
 Start tasks and carry on with independent work. Replies arrive automatically at a safe turn boundary or wake an idle parent. If the next decision depends on outstanding work, wait for just those tasks:
 
@@ -52,7 +52,7 @@ sub_result({ ids: [a, b], wait: true })
 
 **Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must have been delivered before this model turn. A successful finish confirms IDs and acceptance without repeating the replies.
 
-**Follow up** with a message. The parent can redirect queued or active work and resume work it paused. If a new reply or failure arrives before the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
+**Follow up** with a message. The parent can redirect queued or active work and resume work it paused. If a reply or failure arrives after the parent planned the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
 
 If a saved answer wins the race with a correction, the answer stands and the correction is rejected. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
 
@@ -82,11 +82,13 @@ Pausing terminates the process (SIGTERM, then SIGKILL) and continuation restarts
 
 A failed execution leaves its task open. The parent receives the failure like a reply, and a message continues the session, resending instructions that never reached it. Nothing retries on its own. A lost or corrupt journal can prevent continuation.
 
-Only active tasks hold a process. Finish and stop remove the task and discard its native journal, not its cached reports. Shutdown, reload and session replacement close all executions and delete the temporary workspace; reopening a saved conversation starts without tasks.
+Removing a task discards its native journal, not its cached reports. Shutdown, reload and session replacement close all executions and delete the temporary workspace; reopening a saved conversation starts without tasks.
 
 ## Views and usage
 
-The UI labels tasks by creation number (e.g. `#2`). Use the full ID from the expanded view for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks. The widget above the editor shows queued, active and paused work, operator holds and outcomes awaiting delivery. Delivered conversations without a hold fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
+The UI labels tasks by creation number (e.g. `#2`). Use the full ID from the expanded view for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks.
+
+The widget above the editor shows queued, active and paused work, operator holds and outcomes awaiting delivery. Delivered conversations without a hold fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
 
 Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of acceptance. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
 

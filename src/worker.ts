@@ -3,6 +3,7 @@ import { contentText, type Usage } from "@earendil-works/pi-ai";
 import {
   getPackageDir,
   parseSessionEntries,
+  type ContextEditEntry,
   type JsonAgentSessionEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
@@ -75,16 +76,26 @@ export function createWorker(
       sessionLost = false,
     ): WorkerReport => {
       const fresh = (entries ?? []).flatMap((entry) =>
-        entry.type === "message" && !known.has(entry.id) ? [entry.message] : [],
+        entry.type === "message" && !known.has(entry.id) ? [entry] : [],
       );
-      const reply = fresh.findLast((message) => message.role === "assistant");
-      // A stop can race a final journal write. Keep a saved conclusion,
-      // but never promote a partial tool turn or an abort to an answer.
-      const interrupted =
+      const attempt = fresh.findLast(
+        ({ message }) => message.role === "assistant",
+      );
+      const reply =
+        attempt?.message.role === "assistant" ? attempt.message : undefined;
+      const reason = reply?.stopReason;
+      const failedAttempt = reason === "error" || reason === "length";
+      // Pi keeps failed attempts in the journal but omits them from context
+      // before retrying. An interruption during recovery is not a final failure.
+      const retired =
         stopRequested &&
-        reply?.stopReason !== "stop" &&
-        reply?.stopReason !== "error" &&
-        reply?.stopReason !== "length";
+        failedAttempt &&
+        entries?.findLast(
+          (entry): entry is ContextEditEntry =>
+            entry.type === "context_edit" && entry.targetId === attempt?.id,
+        )?.replacement === null;
+      const interrupted =
+        stopRequested && (retired || (reason !== "stop" && !failedAttempt));
       if (!interrupted && !error) {
         const diagnostics = stderr.trim() ? `: ${stderr.trim()}` : "";
         if (!reply) fail(`No new assistant response${diagnostics}`);
@@ -99,7 +110,7 @@ export function createWorker(
         usage: entries && sessionUsage(entries),
         ...(error ? { error } : {}),
         interrupted,
-        inputPersisted: fresh.some((message) => message.role === "user"),
+        inputPersisted: fresh.some(({ message }) => message.role === "user"),
         saved: entries !== undefined,
         sessionLost,
       };

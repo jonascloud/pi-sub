@@ -432,7 +432,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Pause, continue or stop selected tasks. Specify ids or all: true. Stop removes tasks without undoing their work.",
+        "Pause, continue or stop selected tasks. Specify ids or all: true. Stop discards tasks without undoing work, except new outcomes that win the race.",
       parameters: Type.Object(
         {
           ids: Type.Optional(taskIds),

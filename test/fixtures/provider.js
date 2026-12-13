@@ -28,13 +28,22 @@ async function respond({ messages }, { signal } = {}) {
   const prompt = contentText(messages[user]?.content ?? "", "");
   if (child && process.env.WORKER_TEST_CHILD_MARKER)
     appendFileSync(process.env.WORKER_TEST_CHILD_MARKER, process.pid + "\n");
-  if (
-    child &&
-    (process.env.WORKER_TEST_GATE ||
-      prompt === "integration:gated" ||
-      prompt === "integration:large-response")
-  )
-    while (!existsSync("release-child")) await delay(20, undefined, { signal });
+  if (child) {
+    const gate = process.env.WORKER_TEST_GATE
+      ? "release-child"
+      : {
+          "integration:gated": "release-child",
+          "integration:large-response": "release-child",
+          "integration:question": "release-question",
+          "integration:large-error": "release-failure",
+        }[prompt];
+    while (gate && !existsSync(gate)) {
+      // A rejected faux callback is a provider failure, not a native abort.
+      if (signal?.aborted)
+        return fauxAssistantMessage("", { stopReason: "aborted" });
+      await delay(20);
+    }
+  }
   const crashed = process.env.WORKER_TEST_CRASH_ONCE;
   if (crashed && !existsSync(crashed)) {
     writeFileSync(crashed, "crashed");
@@ -55,8 +64,6 @@ async function respond({ messages }, { signal } = {}) {
 
   if (child) {
     if (prompt === "integration:question") {
-      while (!existsSync("release-question"))
-        await delay(20, undefined, { signal });
       if (
         !messages.some(
           (m) =>
@@ -67,8 +74,6 @@ async function respond({ messages }, { signal } = {}) {
       return fauxAssistantMessage("NEEDS_INPUT: Which API?");
     }
     if (prompt === "integration:large-error") {
-      while (!existsSync("release-failure"))
-        await delay(20, undefined, { signal });
       throw new Error(
         "failure evidence ".repeat(500) + "END_OF_FAILURE_REPORT",
       );
