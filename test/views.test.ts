@@ -40,7 +40,7 @@ const taskSet = [
     description: "Scope",
     execution: {
       provider: "local",
-      model: "vendor/reasoner",
+      model: "vendor/model",
       thinking: "high",
     },
     response: "Which scope?",
@@ -76,10 +76,8 @@ test("collapsed deliveries share a structured overview, including questions and 
   expect(rows).toEqual(messageView(replyBatch(taskSet, store)));
   expect(rows[0]).toMatch(/^5 tasks · .*1 question/);
   const overview = rows.join("\n");
-  expect(overview).toMatch(/m +Ready +0:00 +#1 · Research\nA real reply/);
-  expect(overview).toMatch(
-    /vendor\/reasoner +Question +0:00 +#2 · Scope\nWhich scope\?/,
-  );
+  expect(overview).toMatch(/m +ready +0:00 #1 Research\nA real reply/);
+  expect(overview).toMatch(/vendor\/model +ask +0:00 #2 Scope\nWhich scope\?/);
   expect(overview).toContain(
     "A real error\nLast response: Partial answer\nUnsent instructions are kept.",
   );
@@ -140,7 +138,7 @@ test.for([false, true])(
         }
       }
       expect(expanded).toContain(`Question · #2 · Scope\nID: ${second}`);
-      expect(expanded).toContain("local/vendor/reasoner:high");
+      expect(expanded).toContain("local/vendor/model:high");
       expect(expanded).toContain("4 tokens");
       expect(expanded).toContain("Unsent instructions: 1");
       if (oversized) {
@@ -161,7 +159,7 @@ test("inline tool deliveries expand decoded multiline text and distinguish opera
   const store = new ReportStore();
   onTestFinished(() => store.dispose());
   const held = task({
-    id: "held",
+    id: first,
     status: "failed",
     operatorPaused: true,
     response: 'First "quote"\nSecond \\path\n\x1b[31mThird\x1b[0m\x07',
@@ -170,15 +168,15 @@ test("inline tool deliveries expand decoded multiline text and distinguish opera
     unsent: 2,
   });
   const paused = task({
-    id: "model",
+    id: second,
     status: "paused",
     description: "Rethink",
   });
   for (const mode of ["inspect", "wait"] as const) {
     const result = prepareToolResult([held, paused], store, mode).result;
     const collapsed = toolView(result).join("\n");
-    expect(collapsed).toMatch(/Failed +0:00 +held · Held by operator/);
-    expect(collapsed).toMatch(/Paused +0:00 +model · Rethink/);
+    expect(collapsed).toMatch(/error +0:00 #1 held · Research/);
+    expect(collapsed).toMatch(/pause +0:00 #2 Rethink/);
     const expanded = toolView(result, true)
       .map((line) => line.trimEnd())
       .join("\n");
@@ -191,7 +189,7 @@ test("inline tool deliveries expand decoded multiline text and distinguish opera
     expect(result.details.tasks[0]!.preview).not.toContain("\n");
   }
   expect(messageView(replyBatch([held], store)).join("\n")).toContain(
-    "Held by operator",
+    "held · Research",
   );
 });
 
@@ -210,7 +208,7 @@ test("collapsed rows stay bounded even when every task fits on the wire", ({
   expect(result.details.report).toBeUndefined();
   const collapsed = toolView(result);
   expect(collapsed[0]).toBe("11 tasks · 11 ready");
-  expect(collapsed.filter((line) => line.includes(" Ready "))).toHaveLength(8);
+  expect(collapsed.filter((line) => line.includes(" ready "))).toHaveLength(8);
   expect(collapsed).toContain("New answer");
   expect(collapsed).toContain("Showing 8 of 11 tasks");
   expect(toolView(result, true).join("\n")).toContain(`ID: ${second}`);

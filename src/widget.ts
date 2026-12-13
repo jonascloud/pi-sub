@@ -4,26 +4,9 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { Coordinator, Summary, TaskView } from "./coordinator.ts";
-import { taskLabel } from "./ids.ts";
-import { oneLine } from "./reports.ts";
 import { taskRow } from "./views.ts";
 
 const maxRows = 8;
-const activityCodes: Partial<Record<TaskView["status"], string>> = {
-  question: "Question",
-  failed: "err",
-  ready: "rdy",
-  paused: "pse",
-  queued: "que",
-};
-const code = (task: TaskView) =>
-  task.operatorPaused
-    ? task.status === "paused"
-      ? "User pause"
-      : "Held"
-    : task.status === "active"
-      ? task.activity || "thk"
-      : (activityCodes[task.status] ?? "");
 // Pi's footer format, without depending on its private component module.
 const tokens = (n: number) =>
   n < 1_000
@@ -69,20 +52,7 @@ export function renderWidget(
           .sort((a, b) => a.index - b.index)
           .map((item) => item.task)
       : open;
-  const lines = shown.map((task) => {
-    const detail = oneLine(task.error ?? task.response, width);
-    const title = oneLine(
-      [taskLabel(task.id), task.description].filter(Boolean).join(" · "),
-      60,
-    );
-    return taskRow(
-      task,
-      code(task),
-      theme.bold(title) + (detail ? theme.fg("muted", ` · ${detail}`) : ""),
-      width,
-      theme,
-    );
-  });
+  const lines = shown.map((task) => taskRow(task, width, theme));
   if (open.length > shown.length)
     lines.push(
       truncateToWidth(

@@ -111,7 +111,14 @@ Removing a task discards its native journal, not its cached reports. Shutdown, r
 
 ## Views and usage
 
-The widget and collapsed transcript show the model, activity or status, elapsed time and task (e.g. `#2 · Audit deployment history`). Expand for the full model name, provider, thinking level and task ID for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks.
+The widget and collapsed transcript use the same compact rows:
+
+```text
+gpt-6.1-terra cmd    0:05 #1 Audit deployment history
+gpt-6.2-sol   ask    1:08 #2 Verify migration
+```
+
+The clock shows minutes and seconds, then hours and minutes (`1h08`). `held` means only you can release the task. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for multiline replies, full task IDs, provider, model, thinking level and usage.
 
 The widget above the editor shows queued, active and paused work, operator holds and outcomes awaiting delivery. Delivered conversations without a hold fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
 

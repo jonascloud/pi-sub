@@ -3,8 +3,9 @@ import type {
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import type { TaskView } from "./coordinator.ts";
 import { taskLabel } from "./ids.ts";
-import { modelLabel, type ModelChoice } from "./models.ts";
+import { modelLabel } from "./models.ts";
 import { isSettled } from "./outcome.ts";
 import {
   countStatuses,
@@ -32,27 +33,23 @@ type Args = {
   finish?: boolean;
 };
 // Saved transcripts can also contain a preformatted provider/model:thinking label.
-type Assignment = ModelChoice | string;
 type TaskDetails = Omit<CurrentDetails, "execution"> & {
-  execution?: Assignment;
+  execution?: CurrentDetails["execution"] | string;
 };
-type Line = {
-  text: string;
-  task?: TaskDetails;
-  style?: "title" | "accent" | "error" | "muted";
-};
+type Line =
+  { text: string; style?: "title" | "error" | "muted" } | { task: TaskDetails };
 type Theme = Parameters<MessageRenderer>[2];
 
-const labels: Record<string, string> = {
-  queued: "Queued",
-  active: "Active",
-  paused: "Paused",
-  question: "Question",
-  ready: "Ready",
-  failed: "Failed",
-  accepted: "Accepted",
-  stopped: "Stopped",
-};
+const activity = {
+  queued: "queue",
+  active: "run",
+  paused: "pause",
+  question: "ask",
+  ready: "ready",
+  failed: "error",
+  accepted: "close",
+  stopped: "stop",
+} satisfies Record<TaskView["status"], string>;
 
 type TaskGroup = {
   tasks?: TaskDetails[];
@@ -69,6 +66,7 @@ function taskGroup(details: unknown): TaskGroup {
       ? group.tasks.filter(
           (task) =>
             !!task &&
+            Object.hasOwn(activity, task.status) &&
             typeof task.id === "string" &&
             typeof task.description === "string",
         )
@@ -76,48 +74,53 @@ function taskGroup(details: unknown): TaskGroup {
   };
 }
 
-const time = (ms: number) => {
-  const s = Math.floor(Math.max(0, ms) / 1000);
-  if (s >= 100 * 3600) return `${Math.floor(s / 3600)}h`;
-  const minutes = `${Math.floor(s / 60) % 60}:${String(s % 60).padStart(2, "0")}`;
-  return s < 3600
-    ? minutes
-    : `${Math.floor(s / 3600)}:${minutes.padStart(5, "0")}`;
-};
+// Five cells: seconds below one hour, minutes thereafter.
+function clock(ms: number) {
+  const minutes = Math.floor(ms / 60000);
+  const two = (n: number) => String(n % 60).padStart(2, "0");
+  if (minutes < 60) return `${minutes}:${two(Math.floor(ms / 1000))}`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 100 ? `${hours}h${two(minutes)}` : `${hours}h`;
+}
 
-type RowTask = Pick<TaskDetails, "execution" | "elapsedMs" | "status">;
-
-/** Keep the task column still as the activity and clock change. */
+/** One compact row for a live task or a recorded snapshot. */
 export function taskRow(
-  task: RowTask,
-  activity: string,
-  title: string,
+  task: TaskView | TaskDetails,
   width: number,
-  theme: Pick<Theme, "fg">,
+  theme: Pick<Theme, "fg" | "bold">,
 ): string {
-  const { execution } = task;
+  const { execution, status, operatorPaused } = task;
   const model =
     typeof execution === "string"
       ? execution.replace(/^[^/]+\//, "").replace(/:[^:]+$/, "")
       : execution?.model;
+  const live = "response" in task && typeof task.response === "string";
+  const state =
+    status === "active" && live
+      ? oneLine(task.activity || "thk", 5)
+      : status === "paused" && operatorPaused
+        ? "held"
+        : activity[status];
   const color =
-    task.status === "question"
-      ? "accent"
-      : task.status === "failed"
-        ? "error"
-        : "muted";
-  const name =
-    width >= 50
-      ? truncateToWidth(oneLine(model || "—"), 16, "…", true) + " "
-      : "";
-  const clock = width >= 34 ? time(task.elapsedMs).padEnd(8) + " " : "";
-  const state = truncateToWidth(activity, 10, "…", true) + " ";
+    status === "question" ? "accent" : status === "failed" ? "error" : "muted";
+  const detail = live ? oneLine(task.error ?? task.response) : "";
+  // A hold can coexist with a final reply. Don't hide either.
+  const held = operatorPaused && status !== "paused" ? "held · " : "";
+  const title = oneLine(`${taskLabel(task.id)} ${held}${task.description}`);
   return truncateToWidth(
-    theme.fg("muted", name) +
-      theme.fg(color, state) +
-      theme.fg("muted", clock) +
-      title,
-    Math.min(96, width),
+    (width >= 38
+      ? theme.fg(
+          "muted",
+          truncateToWidth(oneLine(model || "—"), 13, "…", true) + " ",
+        )
+      : "") +
+      theme.fg(color, state.padEnd(5) + " ") +
+      (width >= 24
+        ? theme.fg("muted", clock(task.elapsedMs).padStart(5) + " ")
+        : "") +
+      theme.bold(title) +
+      (detail ? theme.fg("muted", ` · ${detail}`) : ""),
+    Math.min(width, 96),
     "…",
   );
 }
@@ -131,17 +134,16 @@ function rows(lines: Line[], theme: Theme, pad: number): Component {
       );
       const room = Math.floor(width) - padding.length * 2;
       if (room < 1) return [];
-      return lines.map(({ text, style, task }) => {
-        const line = oneLine(text, 4096);
-        const title =
-          style === "title"
-            ? theme.bold(line)
-            : style
-              ? theme.fg(style, line)
-              : line;
-        const row = task
-          ? taskRow(task, labels[task.status] ?? "Task", title, room, theme)
-          : truncateToWidth(title, room);
+      return lines.map((line) => {
+        if ("task" in line)
+          return padding + taskRow(line.task, room, theme) + padding;
+        const text = truncateToWidth(oneLine(line.text, 4096), room);
+        const row =
+          line.style === "title"
+            ? theme.bold(text)
+            : line.style
+              ? theme.fg(line.style, text)
+              : text;
         return padding + row + padding;
       });
     },
@@ -159,91 +161,69 @@ function wrapped(text: string, pad: number): Component {
   };
 }
 
-function taskName(task: TaskDetails) {
-  return [
-    taskLabel(task.id),
-    task.operatorPaused ? "Held by operator" : undefined,
-    task.description,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-}
-
-function taskSummary(task: TaskDetails): Line[] {
-  return [
-    { text: taskName(task), task, style: "title" },
-    ...(typeof task.error === "string" && task.error
-      ? [{ text: task.error, style: "error" as const }]
-      : []),
-    // A stopped or interrupted execution may contain text without a reply.
-    ...(isSettled(task.status) &&
-    typeof task.preview === "string" &&
-    task.preview
-      ? [
-          {
-            text: task.error ? `Last response: ${task.preview}` : task.preview,
-            style: "muted" as const,
-          },
-        ]
-      : []),
-    ...(task.unsent && task.status !== "queued" && task.status !== "active"
-      ? [{ text: "Unsent instructions are kept.", style: "muted" as const }]
-      : []),
-  ];
-}
-
 function groupLines(
-  { tasks = [], count, statusCounts, report }: TaskGroup,
+  { tasks = [], count = tasks.length, statusCounts, report }: TaskGroup,
   expanded: boolean,
 ): Line[] {
-  const shown = tasks.length;
-  const total = count ?? shown;
-  const counts: Record<string, number | undefined> =
-    statusCounts ?? countStatuses(tasks);
-  const overview = Object.entries(labels).flatMap(([status, label]) =>
-    counts[status] ? [`${counts[status]} ${label.toLowerCase()}`] : [],
-  );
-  return [
-    ...(total > 1
-      ? [
-          {
-            text: [`${total} tasks`, ...overview].join(" · "),
-            style: "title" as const,
-          },
-        ]
-      : []),
-    ...tasks.flatMap(expanded ? taskMetadata : taskSummary),
-    ...(shown < total
-      ? [
-          {
-            text: `Showing ${shown} of ${total} tasks`,
-            style: "muted" as const,
-          },
-        ]
-      : []),
-    ...(report && !expanded
-      ? [{ text: reportLink(report), style: "muted" as const }]
-      : []),
-  ];
+  const lines: Line[] = [];
+  if (count > 1) {
+    const overview = Object.entries(statusCounts ?? countStatuses(tasks)).map(
+      ([status, n]) => `${n} ${status}`,
+    );
+    lines.push({
+      text: [`${count} tasks`, ...overview].join(" · "),
+      style: "title",
+    });
+  }
+  for (const task of tasks) {
+    lines.push({ task });
+    if (expanded) continue;
+    const { status, error, preview, unsent } = task;
+    if (typeof error === "string" && error)
+      lines.push({ text: error, style: "error" });
+    // An interrupted execution can have draft text without a reply.
+    if (isSettled(status) && typeof preview === "string" && preview)
+      lines.push({
+        text: error ? `Last response: ${preview}` : preview,
+        style: "muted",
+      });
+    if (unsent && status !== "queued" && status !== "active")
+      lines.push({ text: "Unsent instructions are kept.", style: "muted" });
+  }
+  if (tasks.length < count)
+    lines.push({
+      text: `Showing ${tasks.length} of ${count} tasks`,
+      style: "muted",
+    });
+  if (report && !expanded)
+    lines.push({ text: reportLink(report), style: "muted" });
+  return lines;
 }
 
-function taskMetadata(task: TaskDetails): Line[] {
-  const { execution } = task;
+function taskMetadata(task: TaskDetails) {
+  const { execution, status } = task;
   const label =
     typeof execution === "string"
       ? execution
       : execution && modelLabel(execution);
   return [
-    { text: `${labels[task.status] ?? "Task"} · ${taskName(task)}` },
-    { text: `ID: ${task.id}` },
-    ...(label ? [{ text: label }] : []),
-    { text: `Session: ${task.sessionFile}` },
-    {
-      text: `${task.elapsedMs} ms · ${task.turns} turns · ${task.toolUses} tools · ${task.tokens} tokens`,
-    },
-    ...(task.unsent ? [{ text: `Unsent instructions: ${task.unsent}` }] : []),
-    ...(task.report ? [{ text: reportLink(task.report) }] : []),
-  ];
+    [
+      status[0].toUpperCase() + status.slice(1),
+      taskLabel(task.id),
+      task.operatorPaused && "Held by operator",
+      task.description,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    `ID: ${task.id}`,
+    label,
+    `Session: ${task.sessionFile}`,
+    `${task.elapsedMs} ms · ${task.turns} turns · ${task.toolUses} tools · ${task.tokens} tokens`,
+    task.unsent && `Unsent instructions: ${task.unsent}`,
+    task.report && reportLink(task.report),
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 type Content =
@@ -273,7 +253,9 @@ function renderDelivery(
           .join("\n");
   if (expanded) {
     const body = group.tasks || group.report ? deliveryText(text) : text;
-    const metadata = lines.map((line) => line.text).join("\n");
+    const metadata = lines
+      .map((line) => ("task" in line ? taskMetadata(line.task) : line.text))
+      .join("\n");
     return wrapped(
       [body, metadata].filter(Boolean).join("\n\n") || "No tasks",
       outputPad,

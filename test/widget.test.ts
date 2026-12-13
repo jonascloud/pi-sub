@@ -51,7 +51,7 @@ test("delivered work is folded away while outstanding replies remain visible", (
   expect(text).toContain("Important answer");
   for (const status of ["queued", "paused", "active"])
     expect(text).toContain(`${status} continuation`);
-  expect(text).toMatch(/User pause .*operator hold/);
+  expect(text).toMatch(/held .*operator hold/);
   expect(text).toContain("3 delivered");
 });
 
@@ -73,7 +73,7 @@ test("gives new questions, failures and pauses priority when rows are scarce", (
   expect(lines.slice(0, 4).join()).toMatch(/Running 0.*Running 3/);
   expect(lines[4]).toContain("Paused");
   expect(lines[5]).toContain("Broken · exited 1");
-  expect(lines[6]).toMatch(/Question .*#2 · Investigate · Which scope\?/);
+  expect(lines[6]).toMatch(/ask .*#2 Investigate · Which scope\?/);
   expect(lines[7]).toBe("  +5 more");
 
   const crowded = render([
@@ -88,7 +88,7 @@ test("gives new questions, failures and pauses priority when rows are scarce", (
     render([
       task({ description: "\x1b[31mRed\x07", response: "a\x1b]8;;x\x07b" }),
     ])[0],
-  ).toMatch(/^m +cmd +1:05 +#1 · Red · ab$/);
+  ).toMatch(/^m +cmd +1:05 #1 Red · ab$/);
 });
 
 test("task columns stay aligned across models, states and elapsed hours", () => {
@@ -109,16 +109,10 @@ test("task columns stay aligned across models, states and elapsed hours", () => 
   const [a, b] = render([running, question], 140).map((line) =>
     stripTerminalSequences(line),
   );
-  expect(a).toMatch(/^gpt-6\.1-terra +cmd +1:05 +#1 · Check releases/);
-  expect(b).toMatch(
-    /^界+… +Question +10:11:01 #1 · Investigate · Which scope\?$/,
-  );
-  const column = (line: string, marker: string) =>
-    visibleWidth(line.slice(0, line.indexOf(marker)));
-  expect(column(a, "cmd")).toBe(column(b, "Question"));
-  expect(column(a, "1:05")).toBe(column(b, "10:11:01"));
-  expect(column(a, "#1")).toBe(column(b, "#1"));
-  expect(render([running], 32)[0]).toContain("#1 · Check");
+  expect(a).toMatch(/^gpt-6\.1-terra cmd    1:05 #1 Check releases/);
+  expect(b).toMatch(/^界+… +ask   10h11 #1 Investigate · Which scope\?$/);
+  for (const line of [a, b]) expect(visibleWidth(line.split("#")[0])).toBe(26);
+  expect(render([running], 32)[0]).toMatch(/^cmd +1:05 #1 Check/);
   for (let width = 1; width <= 140; width++)
     for (const line of render([running, question], width))
       expect(visibleWidth(line)).toBeLessThanOrEqual(Math.min(width, 96));
