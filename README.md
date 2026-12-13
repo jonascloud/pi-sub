@@ -4,7 +4,7 @@ Delegate an investigation without bringing its entire working context into your 
 
 For example, ask two children to investigate separate rollout histories. The parent needs the live versions and the evidence for a common rollback, not both logs. If a later question concerns an earlier release, ask the same children. They can use their histories and check what has changed.
 
-A **task** owns the session. Each **execution** runs a fresh `pi --mode json --print` process. A reply, question or failure ends the execution, not the conversation. Idle tasks occupy no worker slot. Pi owns history, compaction, tools and retries; a follow-up is not a guarantee of exact recall or a cache hit.
+A **task** owns the session. Each **execution** runs a fresh `pi --mode json --print` process. A reply, question or failure ends the execution, not the conversation. Each parent session runs up to four child processes at once. Additional work waits in the queue. Pi owns history, compaction, tools and retries; a follow-up is not a guarantee of exact recall or a cache hit.
 
 ## Install
 
@@ -16,29 +16,25 @@ pi install git:github.com/jonascloud/pi-sub
 
 Use `/reload` after installation or source changes.
 
-## Settings
+## Models
 
-Open `/sub:settings` and type part of a model or provider name to search. `/sub:settings terra` opens the same list with a search already applied.
+Open `/sub:models` and type part of a model or provider name to search. `/sub:models terra` opens the same list with a search already applied.
 
 ```text
 ★ gpt-6.3-astra · high     Default · openai-codex
 ✓ gpt-6.2-sol · medium     Allowed · openai-codex
-  Max. parallel tasks · 4
 + gpt-6.1-terra            openai-codex
 ```
 
 - **+** Select a model and its thinking level to allow it. The first approval becomes the default. Adding another keeps the existing default.
 - **✓** Select an allowed model to make it the default, change its thinking level, allow an additional level or remove it for new tasks.
 - **★** The default is used when the parent omits `model`. To remove it, approve a replacement first.
-- **Max. parallel tasks** limits simultaneous child executions (default: 4). Raising it admits queued work immediately. Lowering it lets running work finish.
 
 Each confirmed change saves immediately. The terminal list stays open for more changes; Escape backs out of a choice or closes the list. RPC presents one edit per command. Changes affect new tasks, not queued work or follow-ups.
 
 The selection shows context size and Pi catalog prices per million input/output tokens, including longer-input tiers. These are estimates, not a spending limit or a bill. The parent sees only usable approvals. A cheaper model can cost more overall if the parent must redo the work.
 
-If the session limit differs from the profile limit, `/sub:settings` shows both. Opening or cancelling settings does not apply the profile limit; a session picks up changes saved elsewhere on its next successful `sub_task` call.
-
-Model approvals and the limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration. If a crash leaves a `.tmp` file next to either setting, close Pi before deleting the leftover `.tmp` file.
+Model approvals are stored in the Pi profile's `pi-sub-model.json`. If a crash leaves a `pi-sub-model.json.tmp` file, close Pi before deleting the leftover `.tmp` file.
 
 ## Parent tools
 

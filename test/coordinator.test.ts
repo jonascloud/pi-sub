@@ -66,10 +66,9 @@ class Fake implements Worker {
     });
   }
 }
-function setup(maxWorkers = 1) {
+function setup() {
   const workers: Fake[] = [];
   const c = new Coordinator({
-    maxWorkers,
     createWorker: (_options, sessionFile, continues) => {
       const worker = new Fake(sessionFile, continues ?? false);
       workers.push(worker);
@@ -94,7 +93,7 @@ describe("parent decisions", () => {
   ])(
     "preserves %o against the entire tool batch that receives it",
     async (report) => {
-      const { c, workers, start } = setup(2);
+      const { c, workers, start } = setup();
       const a = start();
       const b = start();
       workers[0]!.close();
@@ -124,8 +123,10 @@ describe("parent decisions", () => {
   );
 
   it("a parent stop cancels work but preserves outcomes that won the race", async () => {
-    const { c, workers, start } = setup(3);
-    const ids = ["interrupt", "reply", "failure", "queued"].map(start);
+    const { c, workers, start } = setup();
+    const ids = ["interrupt", "reply", "failure", "finished", "queued"].map(
+      start,
+    );
     const stopping = c.control("stop", ids);
     await expect(c.control("pause", [ids[0]], "operator")).rejects.toThrow(
       "stopping",
@@ -133,21 +134,24 @@ describe("parent decisions", () => {
     workers[0].close({ interrupted: true });
     workers[1].close({ text: "NEEDS_INPUT: Which API?" });
     workers[2].close({ error: "failed" });
+    workers[3].close();
     const views = await stopping;
     expect(views.map((t) => t.status)).toEqual([
       "stopped",
       "question",
       "failed",
+      "ready",
       "stopped",
     ]);
-    expect(c.inbox().map((t) => t.id)).toEqual(ids.slice(1, 3));
+    expect(c.inbox().map((t) => t.id)).toEqual(ids.slice(1, 4));
     c.markDelivered(views);
     expect(c.inbox()).toEqual([]);
     c.beginTurn();
     await c.message(ids[1], "answer");
     const discard = c.control("stop", "all", "operator");
-    workers[3].close();
+    workers[4].close();
     expect((await discard).map((t) => t.status)).toEqual([
+      "stopped",
       "stopped",
       "stopped",
     ]);
@@ -208,7 +212,7 @@ describe("pausing and redirecting", () => {
     const a = start(),
       b = start();
     const pause = c.control("pause", "all");
-    workers[0]!.close({ interrupted: true });
+    for (const worker of workers) worker.close({ interrupted: true });
     await pause;
     await c.control("pause", [b], "operator");
     await expect(c.control("continue", "all")).rejects.toThrow("/sub:continue");
@@ -216,18 +220,19 @@ describe("pausing and redirecting", () => {
     await c.control("pause", "all", "operator");
     await expect(c.message(a, "again")).rejects.toThrow("/sub:continue");
     await c.control("stop", "all", "operator");
-    expect(workers).toHaveLength(1);
+    expect(workers).toHaveLength(2);
     await c.dispose();
   });
 
   it("pausing every task holds queued work too, and each continues on its own", async () => {
     const { c, workers, start } = setup();
-    const ids = ["first", "second", "third"].map(start);
+    const briefs = ["a", "b", "c", "d", "queued"];
+    const ids = briefs.map(start);
     const pausing = c.control("pause", "all");
-    expect(c.get(ids[1]!).status).toBe("paused");
-    workers[0]!.close({ interrupted: true });
+    expect(c.get(ids[4]).status).toBe("paused");
+    for (const worker of workers) worker.close({ interrupted: true });
     await pausing;
-    expect(workers).toHaveLength(1); // The freed slot admits nothing paused with it.
+    expect(workers).toHaveLength(4);
     for (const id of ids) expect(c.get(id).status).toBe("paused");
     const later = start("later"); // New work is not held back.
     expect(c.get(later).status).toBe("active");
@@ -236,15 +241,15 @@ describe("pausing and redirecting", () => {
     );
     expect(c.get(ids[0]!).status).toBe("paused");
     await c.control("continue", ids);
-    workers[1]!.close();
-    for (let i = 0; i < ids.length; i++) {
+    workers[4].close();
+    for (const [i, id] of ids.entries()) {
       await tick();
-      expect(workers[i + 2]!.sessionFile).toBe(c.get(ids[i]!).sessionFile);
-      // Only the interrupted one had received its brief.
-      expect(workers[i + 2]!.run).toHaveBeenCalledExactlyOnceWith(
-        ["Continue the task.", "second", "third"][i],
+      const worker = workers[5 + i];
+      expect(worker.sessionFile).toBe(c.get(id).sessionFile);
+      expect(worker.run).toHaveBeenCalledExactlyOnceWith(
+        i < 4 ? "Continue the task." : briefs[i],
       );
-      workers[i + 2]!.close();
+      worker.close();
     }
     await tick();
     await c.dispose();
@@ -331,7 +336,7 @@ describe("pausing and redirecting", () => {
 it("queueing a retry clears the failed outcome but preserves its report and unsaved input", async () => {
   const { c, workers, start } = setup();
   const id = start("brief");
-  start("blocker");
+  for (let i = 0; i < 4; i++) start("blocker");
   workers[0]!.close({
     text: "partial answer",
     error: "failed",
@@ -356,60 +361,49 @@ it("queueing a retry clears the failed outcome but preserves its report and unsa
     error: "failed",
   });
 
-  workers[1]!.close();
+  for (const worker of workers.slice(1)) worker.close();
   await tick();
-  expect(workers[2]!.continues).toBe(false);
-  expect(workers[2]!.run).toHaveBeenCalledExactlyOnceWith("brief\n\nAgain.");
-  workers[2]!.close();
+  const retry = workers.at(-1)!;
+  expect(retry.continues).toBe(false);
+  expect(retry.run).toHaveBeenCalledExactlyOnceWith("brief\n\nAgain.");
+  retry.close();
   await c.dispose();
 });
 
-describe("synchronous races", () => {
-  it("preserves the worker limit when observers synchronously queue work", async () => {
-    const { c, workers, start } = setup(2);
-    const first = start("first");
-    let added = false;
-    c.subscribe(() => {
-      if (
-        !added &&
-        c
-          .outstanding()
-          .some(
-            (task) => task.description === "second" && task.status === "active",
-          )
-      ) {
-        added = true;
-        start("third");
-      }
-    });
-    start("second");
-    expect(workers).toHaveLength(2);
-    expect(
-      c.outstanding().find((task) => task.description === "third")?.status,
-    ).toBe("queued");
-    workers[0]!.close();
-    await tick();
-    expect(workers).toHaveLength(3);
-    workers[1]!.close();
-    workers[2]!.close();
-    await tick();
-    receive(c);
-    await c.control("stop", [first]);
-    await c.dispose();
+it("admits a fifth task queued by a synchronous observer only after a worker exits", async () => {
+  const { c, workers, start } = setup();
+  for (let i = 0; i < 3; i++) start();
+  const unsubscribe = c.subscribe(() => {
+    if (workers.length !== 4) return;
+    unsubscribe();
+    start("fifth");
   });
+  start("fourth");
+  expect(workers).toHaveLength(4);
+  expect(c.outstanding().at(-1)).toMatchObject({
+    description: "fifth",
+    status: "queued",
+  });
+  workers[0].close();
+  await tick();
+  expect(workers).toHaveLength(5);
+  expect(workers[4].run).toHaveBeenCalledExactlyOnceWith("fifth");
+  for (const worker of workers.slice(1)) worker.close();
+  await c.dispose();
 });
 
 it("keeps first-delivery evidence through the next decision despite concurrent writes and removal", async () => {
   const count = 20;
-  const { c, workers, start } = setup(count);
+  const { c, workers, start } = setup();
   try {
     const ids = Array.from({ length: count }, () => start());
-    for (const [i, worker] of workers.entries())
-      worker.close({
+    for (const [i, id] of ids.entries()) {
+      workers[i].close({
         text: "x".repeat(i === 0 ? 1500 : 2500) + i,
         error: i === 1 ? "failed" : undefined,
       });
-    await tick(); // The failure alone would release a join before all workers settled.
+      await c.wait([id]);
+    }
     const tasks = c.getMany(ids);
     const store = c.reports;
     store.put(
@@ -552,22 +546,10 @@ describe("usage", () => {
   });
 });
 
-it("a changed limit admits waiting work without preempting active workers", async () => {
+it("rejects a blank brief before starting a worker", async () => {
   const { c, workers, start } = setup();
-  start("first");
-  start("second");
-  const third = start("third");
-  c.setMaxWorkers(2);
-  expect(workers).toHaveLength(2);
-  c.setMaxWorkers(1);
-  for (const worker of workers) expect(worker.stop).not.toHaveBeenCalled();
-  workers[0]!.close();
-  await tick();
-  expect(c.get(third).status).toBe("queued");
-  workers[1]!.close();
-  await tick();
-  expect(c.get(third).status).toBe("active");
-  workers[2]!.close();
+  expect(() => start(" \t\n")).toThrow(/empty/);
+  expect(workers).toHaveLength(0);
   await c.dispose();
 });
 
@@ -575,6 +557,7 @@ describe("task groups", () => {
   it("observes queued work in caller order, then accepts only the entire settled group", async () => {
     const { c, workers, start } = setup();
     const first = start("first");
+    for (let i = 0; i < 3; i++) start();
     const second = start("second");
     const third = start("third");
     const ids = [third, first, second];
@@ -606,17 +589,18 @@ describe("task groups", () => {
       { id: second, status: "active" },
     ]);
 
-    workers[1]!.close({ text: "Any questions?" });
+    for (const worker of workers.slice(1, 4)) worker.close();
+    workers[4].close({ text: "Any questions?" });
     await tick();
     expect(observed).not.toHaveBeenCalled();
-    workers[2]!.close();
+    workers[5].close();
     expect(await settled).toMatchObject([
       { id: third, status: "ready" },
       { id: first, status: "ready" },
       { id: second, status: "ready" },
     ]);
 
-    c.markDelivered(c.getMany([first, third]));
+    c.markDelivered(c.inbox().filter((task) => task.id !== second));
     c.beginTurn();
     expect(() => c.acceptMany(ids)).toThrow(/undelivered/);
     c.markDelivered([c.get(second)]);
@@ -633,7 +617,7 @@ describe("task groups", () => {
   it.each([{ text: "NEEDS_INPUT: Which API?" }, { error: "No credentials" }])(
     "interrupts only once per delivered outcome: %o",
     async (outcome) => {
-      const { c, workers, start } = setup(2);
+      const { c, workers, start } = setup();
       const a = start("A");
       const b = start("B");
       const ids = [b, a];
@@ -701,6 +685,7 @@ describe("task groups", () => {
   it("returns an ordered timeout snapshot and rejects on abort or removal", async () => {
     const { c, workers, start } = setup();
     const active = start();
+    for (let i = 0; i < 3; i++) start();
     const queued = start();
     const ids = [queued, active];
     expect(await c.wait(ids, undefined, 1)).toMatchObject([
@@ -715,7 +700,7 @@ describe("task groups", () => {
     const removed = expect(c.wait(ids)).rejects.toThrow("Task was removed");
     await c.control("stop", [queued]);
     await removed;
-    workers[0]!.close();
+    for (const worker of workers) worker.close();
     await c.dispose();
   });
 

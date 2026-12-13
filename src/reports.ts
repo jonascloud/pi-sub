@@ -3,7 +3,7 @@ import { Check } from "typebox/value";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { interrupts, isSettled, isUpdate } from "./outcome.ts";
 import type { TaskView } from "./coordinator.ts";
-import { modelLabel } from "./settings.ts";
+import { modelLabel } from "./models.ts";
 import { ReportStore, type ReportRef } from "./report-store.ts";
 
 /** Raw UTF-8 result and preview limits; only the envelope counts JSON escapes. */

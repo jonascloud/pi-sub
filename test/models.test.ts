@@ -9,17 +9,12 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import {
-  configureSettings,
-  modelGuidance,
-  resolveSettings,
-} from "../src/settings.ts";
+import { configureModels, modelGuidance, resolveModel } from "../src/models.ts";
 
 const saved = { provider: "p", model: "vendor/small", thinking: "off" };
 const large = { provider: "p", model: "large", thinking: "high" };
 let profile: string;
 const config = () => join(profile, "pi-sub-model.json");
-const limitConfig = () => join(profile, "pi-sub-limit.json");
 beforeEach(() => {
   profile = mkdtempSync(join(tmpdir(), "pi-sub-model-"));
   vi.stubEnv("PI_CODING_AGENT_DIR", profile);
@@ -66,7 +61,7 @@ test.each([
   ["unsupported thinking", JSON.stringify({ ...saved, thinking: "high" })],
 ])("rejects %s instead of substituting an available execution", (_, data) => {
   writeFileSync(config(), data);
-  expect(() => resolveSettings(context())).toThrow(/\/sub:settings/);
+  expect(() => resolveModel(context())).toThrow(/\/sub:models/);
 });
 
 test("only exact approved assignments are selectable and priced, including the default", () => {
@@ -78,10 +73,8 @@ test("only exact approved assignments are selectable and priced, including the d
   expect(modelGuidance(ctx)).toContain(
     "p/vendor/small:off (default) — ? context, ?",
   );
-  expect(resolveSettings(ctx, "p/vendor/small:off")).toEqual(
-    resolveSettings(ctx),
-  );
-  expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
+  expect(resolveModel(ctx, "p/vendor/small:off")).toEqual(resolveModel(ctx));
+  expect(resolveModel(ctx, "p/large:high")).toEqual(large);
   for (const name of [
     "large",
     "p/large",
@@ -91,7 +84,7 @@ test("only exact approved assignments are selectable and priced, including the d
     " p/large:high",
     "",
   ])
-    expect(() => resolveSettings(ctx, name)).toThrow(/not approved/);
+    expect(() => resolveModel(ctx, name)).toThrow(/not approved/);
 });
 
 test("unusable approvals stay out of guidance without falling back or blocking other choices", () => {
@@ -108,9 +101,9 @@ test("unusable approvals stay out of guidance without falling back or blocking o
   expect(guidance).toContain("Default unavailable");
   expect(guidance).toContain("p/large:high");
   expect(guidance).not.toMatch(/missing|vendor/);
-  expect(() => resolveSettings(ctx)).toThrow(/unsupported/);
-  expect(() => resolveSettings(ctx, "p/missing:off")).toThrow(/unavailable/);
-  expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
+  expect(() => resolveModel(ctx)).toThrow(/unsupported/);
+  expect(() => resolveModel(ctx, "p/missing:off")).toThrow(/unavailable/);
+  expect(resolveModel(ctx, "p/large:high")).toEqual(large);
 });
 
 test("one terminal visit can search, allow, change thinking and promote without losing the default", async () => {
@@ -148,18 +141,18 @@ test("one terminal visit can search, allow, change thinking and promote without 
       });
     },
   });
-  await configureSettings("", { ...ctx, mode: "tui" }, 4, vi.fn());
+  await configureModels("", { ...ctx, mode: "tui" });
   expect(screens[0]).toContain("Allow: p/large");
   expect(screens[0]).not.toContain("vendor/small");
   expect(screens[1]).toContain("Also allowed: p/large:high");
   expect(screens[2]).toContain("Also allowed: p/large:medium");
   expect(screens[3]).toContain("Default model: p/large:medium");
-  expect(resolveSettings(ctx).execution).toEqual({
+  expect(resolveModel(ctx)).toEqual({
     ...large,
     thinking: "medium",
   });
-  expect(resolveSettings(ctx, "p/vendor/small:off").execution).toEqual(saved);
-  expect(() => resolveSettings(ctx, "p/large:high")).toThrow(/not approved/);
+  expect(resolveModel(ctx, "p/vendor/small:off")).toEqual(saved);
+  expect(() => resolveModel(ctx, "p/large:high")).toThrow(/not approved/);
 });
 
 test("additional thinking levels are distinct approvals and removing the default requires a successor", async () => {
@@ -182,15 +175,13 @@ test("additional thinking levels are distinct approvals and removing the default
       return next;
     },
   });
-  await configureSettings("", ctx, 4, vi.fn());
-  expect(resolveSettings(ctx, "p/large:medium").execution.thinking).toBe(
-    "medium",
-  );
-  await configureSettings("", ctx, 4, vi.fn());
-  expect(resolveSettings(ctx).execution).toEqual(large);
-  await configureSettings("", ctx, 4, vi.fn());
-  expect(resolveSettings(ctx).execution.thinking).toBe("medium");
-  expect(() => resolveSettings(ctx, "p/large:high")).toThrow(/not approved/);
+  await configureModels("", ctx);
+  expect(resolveModel(ctx, "p/large:medium").thinking).toBe("medium");
+  await configureModels("", ctx);
+  expect(resolveModel(ctx)).toEqual(large);
+  await configureModels("", ctx);
+  expect(resolveModel(ctx).thinking).toBe("medium");
+  expect(() => resolveModel(ctx, "p/large:high")).toThrow(/not approved/);
 });
 
 test("a competing writer cannot overwrite or remove an in-progress approval change", async () => {
@@ -201,11 +192,11 @@ test("a competing writer cannot overwrite or remove an in-progress approval chan
     select: async (_title, items) =>
       items.includes("high") ? "high" : "Allow: p/large",
   });
-  await expect(
-    configureSettings("large", ctx, 4, vi.fn()),
-  ).rejects.toMatchObject({ code: "EEXIST" });
+  await expect(configureModels("large", ctx)).rejects.toMatchObject({
+    code: "EEXIST",
+  });
   expect(readFileSync(pending, "utf8")).toBe("in progress");
-  expect(resolveSettings(ctx).execution).toEqual(saved);
+  expect(resolveModel(ctx)).toEqual(saved);
 });
 
 test("a stale dialog cannot restore a revoked model", async () => {
@@ -218,10 +209,8 @@ test("a stale dialog cannot restore a revoked model", async () => {
       );
     },
   });
-  await expect(configureSettings("", ctx, 4, vi.fn())).rejects.toThrow(
-    /changed/,
-  );
-  expect(() => resolveSettings(ctx, "p/large:high")).toThrow(/not approved/);
+  await expect(configureModels("", ctx)).rejects.toThrow(/changed/);
+  expect(() => resolveModel(ctx, "p/large:high")).toThrow(/not approved/);
 });
 
 test("cancelling the thinking choice does not partially save the selected model", async () => {
@@ -231,66 +220,10 @@ test("cancelling the thinking choice does not partially save the selected model"
     .mockResolvedValueOnce("Allow: p/large")
     .mockResolvedValueOnce(undefined);
   const ctx = context({ select });
-  await configureSettings("large", ctx, 4, vi.fn());
+  await configureModels("large", ctx);
   expect(select).toHaveBeenLastCalledWith(
     "Allow p/large · thinking",
     expect.arrayContaining(["high"]),
   );
-  expect(resolveSettings(ctx)).toEqual({ execution: saved, maxWorkers: 4 });
-});
-
-test("rejecting a zero limit changes neither the profile nor the live session", async () => {
-  writeFileSync(limitConfig(), JSON.stringify({ maxWorkers: 2 }));
-  const apply = vi.fn();
-  const notify = vi.fn();
-  await configureSettings(
-    "",
-    context({
-      select: async (_title, options) =>
-        options.find((i) => i.startsWith("Max. parallel tasks")),
-      input: async () => "0",
-      notify,
-    }),
-    2,
-    apply,
-  );
-  expect(notify).toHaveBeenCalledWith(expect.any(String), "warning");
-  expect(apply).not.toHaveBeenCalled();
-  expect(JSON.parse(readFileSync(limitConfig(), "utf8")).maxWorkers).toBe(2);
-});
-
-test("saving a model preserves a concurrent change to the profile limit", async () => {
-  writeFileSync(config(), JSON.stringify(saved));
-  const ctx = context({
-    select: async (_title, options) => {
-      if (!options.includes("high")) return "Allow: p/large";
-      writeFileSync(limitConfig(), JSON.stringify({ maxWorkers: 7 }));
-      return "high";
-    },
-  });
-  await configureSettings("large", ctx, 4, vi.fn());
-  expect(resolveSettings(ctx)).toEqual({
-    execution: saved,
-    maxWorkers: 7,
-  });
-  expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
-});
-
-test("a malformed saved limit blocks admission until repaired, without losing the model", async () => {
-  writeFileSync(config(), JSON.stringify(saved));
-  writeFileSync(limitConfig(), JSON.stringify({ maxWorkers: -1 }));
-  const ctx = context({
-    select: async (_title, options) =>
-      options.find(
-        (option) =>
-          option.startsWith("Max. parallel tasks") &&
-          option.includes("invalid"),
-      ),
-    input: async () => "2",
-  });
-  expect(() => resolveSettings(ctx)).toThrow(
-    /pi-sub-limit\.json.*\/sub:settings/,
-  );
-  await configureSettings("", ctx, 4, vi.fn());
-  expect(resolveSettings(ctx)).toEqual({ execution: saved, maxWorkers: 2 });
+  expect(resolveModel(ctx)).toEqual(saved);
 });

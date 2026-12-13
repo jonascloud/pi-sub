@@ -31,7 +31,6 @@ async function host({
   const cwd = await mkdtemp(join(tmpdir(), "pi-sub-extension-"));
   const agentDir = join(cwd, "agent");
   const config = join(agentDir, "pi-sub-model.json");
-  const limitConfig = join(agentDir, "pi-sub-limit.json");
   const marker = join(cwd, "child-called");
   const gate = join(cwd, "release-child");
   const client = new RpcClient({
@@ -121,7 +120,6 @@ async function host({
     client,
     cwd,
     config,
-    limitConfig,
     marker,
     release: () => writeFile(gate, ""),
     ask,
@@ -166,21 +164,16 @@ function nextToolCall(client: RpcClient, name: string) {
   );
 }
 
-async function settings(
+async function selectModel(
   client: RpcClient,
   args: string,
   select: (options: string[]) => string | undefined,
-  input?: string,
 ) {
   // RpcClient exposes the UI requests but has no public method to answer them.
   const off = client.onEvent(
     (e: JsonAgentSessionEvent | RpcExtensionUIRequest) => {
-      if (
-        e.type !== "extension_ui_request" ||
-        (e.method !== "select" && e.method !== "input")
-      )
-        return;
-      const value = e.method === "input" ? input : select(e.options);
+      if (e.type !== "extension_ui_request" || e.method !== "select") return;
+      const value = select(e.options);
       const answer: RpcExtensionUIResponse = {
         type: "extension_ui_response",
         id: e.id,
@@ -189,7 +182,7 @@ async function settings(
       client["process"]!.stdin!.write(`${JSON.stringify(answer)}\n`);
     },
   );
-  await client.prompt(`/sub:settings ${args}`.trim()).finally(off);
+  await client.prompt(`/sub:models ${args}`.trim()).finally(off);
 }
 
 test("changing the subagent model affects only new tasks, not the parent or a continuation", async () => {
@@ -198,12 +191,12 @@ test("changing the subagent model affects only new tasks, not the parent or a co
   await h.ask(`wait:${first.id}`);
   const original = await h.journal();
   const offered: string[][] = [];
-  await settings(h.client, "WORKER-TEST/oth", (options) => {
+  await selectModel(h.client, "WORKER-TEST/oth", (options) => {
     offered.push(options);
     return options.includes("high") ? "high" : options[0];
   });
   expect(offered[0]).toEqual(["Allow: worker-test/other"]);
-  await settings(h.client, "other", (items) =>
+  await selectModel(h.client, "other", (items) =>
     items.find(
       (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
     ),
@@ -261,7 +254,7 @@ test("changing the subagent model affects only new tasks, not the parent or a co
 }, 30000);
 
 test.each([
-  ["no selected model", { configured: false }, /\/sub:settings/],
+  ["no selected model", { configured: false }, /\/sub:models/],
   ["untrusted project", { trusted: false }, /trust/i],
 ] as const)(
   "%s prevents delegation",
@@ -281,14 +274,17 @@ test("the parent can select an approved assignment but cannot revive a revoked o
   const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
   const alternate = "worker-test/other:high";
   const request = `start-model:${alternate}`;
-  await settings(h.client, "", (items) =>
-    items.find(
-      (item) => item === "Allow: worker-test/other" || item === "high",
-    ),
-  );
+  await selectModel(h.client, "", (items) => {
+    if (items.includes("high")) return "high";
+    expect(items).toEqual([
+      "Default model: worker-test/fake:off",
+      "Allow: worker-test/other",
+    ]);
+    return "Allow: worker-test/other";
+  });
   const { id } = await h.start(request);
   await h.ask(`wait:${id}`);
-  await settings(h.client, "", (items) =>
+  await selectModel(h.client, "", (items) =>
     items.find(
       (item) =>
         item === `Also allowed: ${alternate}` || item.startsWith("Remove for"),
@@ -505,55 +501,6 @@ test("a new failure interrupts a join; explicit finish is atomic and retains the
   await h.ask(page);
   expect((await h.lastTool("sub_result")).isError).toBe(true);
 }, 30000);
-
-test("a saved slot limit gates new tasks; raising it admits queued work without another task call", async () => {
-  const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const limit = (n: number) =>
-    settings(
-      h.client,
-      "",
-      (options) => options.find((s) => s.startsWith("Max. parallel tasks")),
-      String(n),
-    );
-  await limit(1);
-  await h.client.newSession();
-  const { id: active } = await h.start();
-  const queued = await h.start();
-  expect(queued).toEqual({ id: expect.any(String), status: "queued" });
-  expect((await h.lastTool("sub_task")).details).toMatchObject({
-    tasks: [queued],
-  });
-  const externalLimit = JSON.stringify({ maxWorkers: 3 });
-  await writeFile(h.limitConfig, externalLimit);
-  await h.ask("start-blank");
-  expect((await h.lastTool("sub_task")).isError).toBe(true);
-  await h.ask(`inspect:${queued.id},${active}`);
-  expect(await h.result()).toMatchObject([
-    queued,
-    { id: active, status: "active" },
-  ]);
-
-  const offered: string[][] = [];
-  await settings(h.client, "", (options) => {
-    offered.push(options);
-    return options.find((s) => s.startsWith("Max. parallel tasks"));
-  });
-  expect(offered).toEqual([
-    [
-      "Default model: worker-test/fake:off",
-      "Max. parallel tasks: 1 (session), 3 (profile)",
-    ],
-  ]);
-  expect(await readFile(h.limitConfig, "utf8")).toBe(externalLimit);
-  await h.ask(`inspect:${queued.id}`);
-  expect(await h.result()).toMatchObject([queued]);
-
-  await limit(2);
-  await vi.waitFor(async () => {
-    const pids = (await readFile(h.marker, "utf8")).trim().split("\n");
-    expect(new Set(pids).size).toBe(2);
-  }, 10000);
-}, 20000);
 
 test("concurrent replies arrive once in the parent's already scheduled turn", async () => {
   const h = await host();

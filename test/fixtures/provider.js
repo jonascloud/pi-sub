@@ -155,8 +155,6 @@ async function respond({ messages }, { signal } = {}) {
         case "read-via-wait":
         case "start":
           return call(task());
-        case "start-blank":
-          return call(task(" \t\n"));
         case "question":
           return call(task("integration:question"));
         case "start-gated":

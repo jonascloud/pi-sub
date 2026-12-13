@@ -2,11 +2,7 @@ import { unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { idSequence } from "./ids.ts";
 import type { Usage } from "@earendil-works/pi-ai";
-import {
-  DEFAULT_MAX_WORKERS,
-  isWorkerLimit,
-  type ModelChoice,
-} from "./settings.ts";
+import type { ModelChoice } from "./models.ts";
 import {
   interrupts,
   isSettled,
@@ -114,11 +110,7 @@ function afterExit(
   return intent === "redirect" ? "queued" : "paused";
 }
 
-function workerLimit(limit: number): number {
-  if (!isWorkerLimit(limit))
-    throw new RangeError("Worker limit must be a positive safe integer");
-  return limit;
-}
+const MAX_WORKERS = 4;
 
 /** A task owns a native session; each admitted execution owns a fresh process. */
 export class Coordinator {
@@ -136,19 +128,16 @@ export class Coordinator {
   private listeners = new Set<() => void>();
   private disposed = false;
   private admitting = false;
-  private max: number;
   private factory: typeof createWorker;
   private onSettled?: () => void;
 
   constructor(
     options: {
-      maxWorkers?: number;
       createWorker?: typeof createWorker;
       /** A task produced a new outcome on its own. */
       onSettled?: () => void;
     } = {},
   ) {
-    this.max = workerLimit(options.maxWorkers ?? DEFAULT_MAX_WORKERS);
     this.factory = options.createWorker ?? createWorker;
     this.onSettled = options.onSettled;
   }
@@ -158,15 +147,6 @@ export class Coordinator {
   }
   get running(): boolean {
     return this.active !== 0;
-  }
-  get maxWorkers(): number {
-    return this.max;
-  }
-  /** Changes admission only; existing executions keep their slots until exit. */
-  setMaxWorkers(limit: number): void {
-    const previous = this.max;
-    this.max = workerLimit(limit);
-    if (limit > previous) this.admit();
   }
   subscribe(listener: () => void) {
     this.listeners.add(listener);
@@ -265,12 +245,10 @@ export class Coordinator {
     prompt: string;
     description: string;
     worker: WorkerOptions;
-    maxWorkers?: number;
   }): string {
     if (this.disposed) throw new Error("Coordinator disposed");
     if (!request.prompt.trim())
       throw new Error("Task prompt must not be empty");
-    const limit = workerLimit(request.maxWorkers ?? this.max);
     const id = this.nextId();
     const task: Task = {
       id,
@@ -293,7 +271,6 @@ export class Coordinator {
     };
     this.tasks.set(id, task);
     this.live.add(task);
-    this.max = limit;
     this.emit();
     this.admit();
     return id;
@@ -306,7 +283,7 @@ export class Coordinator {
     if (this.disposed || this.admitting) return;
     this.admitting = true;
     try {
-      while (!this.disposed && this.active < this.max) {
+      while (!this.disposed && this.active < MAX_WORKERS) {
         const t = this.nextQueued();
         if (!t) return;
         const worker = this.factory(

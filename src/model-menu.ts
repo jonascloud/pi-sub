@@ -23,21 +23,25 @@ export interface MenuPosition {
   selected?: string;
 }
 
-export async function settingsMenu<T extends MenuRow>(
+export async function modelMenu<T extends MenuRow>(
   ctx: ExtensionCommandContext,
   rows: T[],
   position: MenuPosition,
 ): Promise<T | undefined> {
+  if (!rows.length) {
+    ctx.ui.notify("No models available. Check your Pi providers.", "warning");
+    return;
+  }
   const search = (query: string) =>
     fuzzyFilter(rows, query, (row) => row.value);
   if (ctx.mode !== "tui") {
     const matches = search(position.query);
     if (!matches.length) {
-      ctx.ui.notify("No matching settings.", "info");
+      ctx.ui.notify("No matching models.", "info");
       return;
     }
     const value = await ctx.ui.select(
-      "Subagent settings",
+      "Subagent models",
       matches.map((row) => row.value),
     );
     return matches.find((row) => row.value === value);
@@ -84,13 +88,13 @@ export async function settingsMenu<T extends MenuRow>(
         const hint = (key: "tui.select.confirm" | "tui.select.cancel") =>
           keys.getKeys(key).join("/");
         return [
-          theme.fg("accent", theme.bold("Subagent settings")) +
+          theme.fg("accent", theme.bold("Subagent models")) +
             theme.fg("muted", " · Changes save immediately"),
           ...input.render(width),
           "",
           ...(row
             ? list.render(width)
-            : [theme.fg("muted", "No matching settings")]),
+            : [theme.fg("muted", "No matching models")]),
           "",
           ...(row
             ? [

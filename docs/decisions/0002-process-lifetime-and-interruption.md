@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Decision
 
-A subagent is an assignment with one native Pi session. Each execution is a fresh short-lived process. At most one execution owns that session at a time. Paused tasks and tasks holding outcomes retain data, not workers or concurrency slots. Do not pool processes or reuse task sessions for unrelated work. Journals and reports are volatile working data owned by the active parent session, not an archive or automatic job recovery.
+A subagent is an assignment with one native Pi session. Each execution is a fresh short-lived process. At most one execution owns that session at a time. Each parent session admits at most four child processes at once to bound resource use without limiting the number of conversations. Further work waits for a process to exit. Paused tasks and tasks holding outcomes retain data, not workers or concurrency slots. Do not pool processes or reuse task sessions for unrelated work. Journals and reports are volatile working data owned by the active parent session, not an archive or automatic job recovery.
 
 ```text
 queued -- admission --> active -- process exit --------------------> outcome

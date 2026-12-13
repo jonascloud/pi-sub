@@ -1,4 +1,4 @@
-import type { ModelChoice } from "./settings.ts";
+import type { ModelChoice } from "./models.ts";
 import { contentText, type Usage } from "@earendil-works/pi-ai";
 import {
   getPackageDir,

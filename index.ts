@@ -10,11 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Coordinator, type TaskView } from "./src/coordinator.ts";
-import {
-  configureSettings,
-  modelGuidance,
-  resolveSettings,
-} from "./src/settings.ts";
+import { configureModels, modelGuidance, resolveModel } from "./src/models.ts";
 import {
   errorResult,
   readReport,
@@ -214,13 +210,10 @@ export default function piSub(pi: ExtensionAPI): void {
   pi.on("turn_end", deliverAtBoundary);
   pi.on("agent_before_settle", deliverAtBoundary);
 
-  pi.registerCommand("sub:settings", {
+  pi.registerCommand("sub:models", {
     description:
-      "Configure the default and other allowed models, and maximum parallel tasks.",
-    handler: (args, ctx) =>
-      configureSettings(args, ctx, coordinator.maxWorkers, (limit) =>
-        coordinator.setMaxWorkers(limit),
-      ),
+      "Choose the default model and approve alternatives for new subagent tasks.",
+    handler: configureModels,
   });
   pi.registerCommand("sub:pause", {
     description: "Pause one subagent by ID, or all of them and the parent.",
@@ -314,9 +307,8 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
-          const { execution, maxWorkers } = resolveSettings(ctx, args.model);
+          const execution = resolveModel(ctx, args.model);
           const id = coordinator.start({
-            maxWorkers,
             prompt: args.prompt,
             description: args.description || args.prompt.slice(0, 80),
             worker: {
