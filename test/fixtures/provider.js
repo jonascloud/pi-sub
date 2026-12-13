@@ -18,7 +18,12 @@ async function respond({ messages }, { signal } = {}) {
   const prompt = contentText(messages[user]?.content ?? "", "");
   if (child && process.env.WORKER_TEST_CHILD_MARKER)
     appendFileSync(process.env.WORKER_TEST_CHILD_MARKER, process.pid + "\n");
-  if (child && (process.env.WORKER_TEST_GATE || prompt === "integration:gated"))
+  if (
+    child &&
+    (process.env.WORKER_TEST_GATE ||
+      prompt === "integration:gated" ||
+      prompt === "integration:large-response")
+  )
     while (!existsSync("release-child")) await delay(20, undefined, { signal });
   const crashed = process.env.WORKER_TEST_CRASH_ONCE;
   if (crashed && !existsSync(crashed)) {
@@ -39,10 +44,27 @@ async function respond({ messages }, { signal } = {}) {
     ).id;
 
   if (child) {
-    if (prompt === "integration:large-error")
+    if (prompt === "integration:question") {
+      while (!existsSync("release-question"))
+        await delay(20, undefined, { signal });
+      if (
+        !messages.some(
+          (m) =>
+            m.role === "system" && m.sections?.pi_sub?.includes("NEEDS_INPUT:"),
+        )
+      )
+        throw new Error("Missing child instructions");
+      return fauxAssistantMessage("NEEDS_INPUT: Which API?");
+    }
+    if (prompt === "integration:large-error") {
+      while (!existsSync("release-failure"))
+        await delay(20, undefined, { signal });
       throw new Error(
         "failure evidence ".repeat(500) + "END_OF_FAILURE_REPORT",
       );
+    }
+    if (prompt === "integration:large-response")
+      return fauxAssistantMessage("oversized response ".repeat(300));
     if (prompt === "integration:permission")
       return last
         ? fauxAssistantMessage("Permission denied")
@@ -76,56 +98,49 @@ async function respond({ messages }, { signal } = {}) {
             ),
           );
         case "inspect":
-          return call(fauxToolCall("sub_result", { ids: [arg ?? taskId()] }));
+        case "wait":
         case "finish":
+        case "finish-with-wait":
           return call(
             fauxToolCall("sub_result", {
-              ids: arg.split(","),
-              finish: true,
-              ...(offset === undefined
-                ? {}
-                : { wait: true, timeout: Number(offset) }),
+              ids: arg?.split(",") ?? [taskId()],
+              ...(scenario === "wait" || scenario === "finish-with-wait"
+                ? { wait: true }
+                : {}),
+              ...(scenario.startsWith("finish") ? { finish: true } : {}),
+              ...(offset === undefined ? {} : { timeout: Number(offset) }),
             }),
           );
         case "refine-task":
           return call(
             fauxToolCall("sub_message", {
-              id: taskId(),
+              id: arg ?? taskId(),
               message: "Check the production schema.",
-            }),
-          );
-        case "accept":
-          return call(
-            fauxToolCall("sub_result", {
-              ids: [taskId()],
-              wait: true,
-              timeout: 15,
-              finish: true,
             }),
           );
         case "failure":
           return call(task("integration:large-error"));
-        case "delegate":
         case "read-via-wait":
         case "start":
           return call(task());
+        case "start-blank":
+          return call(task(" \t\n"));
+        case "question":
+          return call(task("integration:question"));
         case "start-gated":
           return call(task("integration:gated"));
+        case "start-large":
+          return call(task("integration:large-response"));
         default:
           throw new Error(`Unknown test scenario: ${scenario}`);
       }
     }
-    if (last.toolName === "sub_task") {
-      if (["delegate", "read-via-wait", "failure"].includes(scenario))
-        return call(
-          fauxToolCall("sub_result", {
-            ids: [taskId()],
-            wait: true,
-            timeout: 15,
-            finish: scenario === "delegate",
-          }),
-        );
-    }
+    if (
+      last.toolName === "sub_task" &&
+      !last.isError &&
+      scenario === "read-via-wait"
+    )
+      return call(fauxToolCall("sub_result", { ids: [taskId()], wait: true }));
   }
   return fauxAssistantMessage("fake response");
 }

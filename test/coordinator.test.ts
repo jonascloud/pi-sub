@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Coordinator } from "../src/coordinator.ts";
 import { REPORT_CACHE_BYTES } from "../src/report-store.ts";
-import { replyBatch, toolResult } from "../src/reports.ts";
+import { prepareToolResult, replyBatch } from "../src/reports.ts";
 import type {
   Worker,
   WorkerEvent,
@@ -198,7 +198,7 @@ it("queueing a retry clears the failed outcome but preserves its report and unsa
     inputPersisted: false,
   });
   const old = (await c.wait([id]))[0]!;
-  c.markDelivered(old);
+  c.markDelivered([old]);
   await c.message(id, "Again.");
   const queued = c.get(id);
   expect(queued).toMatchObject({
@@ -271,9 +271,9 @@ it("keeps every report readable through its first handoff, even after FIFO displ
       ),
     );
     store.put("z"); // FIFO displaces the oldest report before anything has been delivered.
-    const accepted = c.acceptMany(ids);
-    const result = toolResult(accepted, store);
-    for (const task of accepted) c.markDelivered(task);
+    const { result, handoff } = prepareToolResult(tasks, store, "wait");
+    c.markDelivered(handoff);
+    c.acceptMany(ids);
     const batch = JSON.parse(result.content[0]!.text).report;
     expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
     expect(store.read(batch.id).text).toContain(tasks[0]!.report!.id);
@@ -289,6 +289,22 @@ it("keeps every report readable through its first handoff, even after FIFO displ
   } finally {
     await c.dispose();
   }
+});
+
+it("notifies only on visible activity changes, not repeated stream deltas", async () => {
+  const { c, workers, start } = setup();
+  const id = start();
+  const changed = vi.fn();
+  c.subscribe(changed);
+  const event = {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta" },
+  } as WorkerEvent;
+  for (let i = 0; i < 1000; i++) workers[0]!.emit(event);
+  expect(changed).toHaveBeenCalledOnce();
+  expect(c.get(id).activity).toBe("txt");
+  workers[0]!.close();
+  await c.dispose();
 });
 
 describe("usage", () => {
@@ -382,22 +398,90 @@ describe("task groups", () => {
       { id: second, status: "active" },
     ]);
 
-    workers[1]!.close({ error: "failed" });
+    workers[1]!.close({ text: "Any questions?" });
     await tick();
     expect(observed).not.toHaveBeenCalled();
     workers[2]!.close();
     expect(await settled).toMatchObject([
       { id: third, status: "ready" },
       { id: first, status: "ready" },
-      { id: second, status: "failed" },
+      { id: second, status: "ready" },
     ]);
 
+    c.markDelivered(c.getMany([first, third]));
+    expect(() => c.acceptMany(ids)).toThrow(/undelivered/);
+    c.markDelivered([c.get(second)]);
     notifications.mockClear();
     expect(c.acceptMany(ids)).toMatchObject(
       ids.map((id) => ({ id, status: "accepted" })),
     );
     expect(notifications.mock.results.map(({ value }) => value)).toEqual([[]]);
     unsubscribe();
+    await c.dispose();
+  });
+
+  it.each([{ text: "NEEDS_INPUT: Which API?" }, { error: "No credentials" }])(
+    "interrupts only once per delivered outcome: %o",
+    async (outcome) => {
+      const { c, workers, start } = setup(2);
+      const a = start("A");
+      const b = start("B");
+      const ids = [b, a];
+      const first = c.wait(ids);
+      workers[0]!.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "NEEDS_INPUT: draft" }],
+        },
+      } as WorkerEvent);
+      workers[0]!.close(outcome);
+      const snapshot = await first;
+      expect(snapshot).toMatchObject([
+        { id: b, status: "active" },
+        { id: a, status: outcome.error ? "failed" : "question" },
+      ]);
+      c.markDelivered(snapshot);
+
+      const next = c.wait(ids);
+      await c.message(a, "Try v2");
+      workers[2]!.close({ text: "NEEDS_INPUT: Which version of v2?" });
+      const latest = await next;
+      expect(latest).toMatchObject([
+        { id: b, status: "active" },
+        {
+          id: a,
+          status: "question",
+          response: "NEEDS_INPUT: Which version of v2?",
+        },
+      ]);
+      c.markDelivered(snapshot); // An old handoff cannot consume a replacement.
+      expect(c.inbox()).toMatchObject([{ id: a, status: "question" }]);
+      expect(() => c.acceptMany([a])).toThrow(/undelivered/);
+      c.markDelivered(latest);
+      expect(c.acceptMany([a])).toMatchObject([{ id: a, status: "accepted" }]);
+      workers[1]!.close();
+      await c.dispose();
+    },
+  );
+
+  it("a late delivery cannot consume a replacement when neither report was stored", async () => {
+    const { c, workers, start } = setup();
+    vi.spyOn(c.reports, "put").mockImplementation(() => {
+      throw new Error("No space");
+    });
+    const id = start();
+    workers[0]!.close();
+    const previous = await c.wait([id]);
+    await c.message(id, "Retry");
+    workers[1]!.close();
+    const current = await c.wait([id]);
+    c.markDelivered(previous);
+    expect(c.inbox()).toMatchObject([
+      { id, status: "failed", error: expect.stringContaining("No space") },
+    ]);
+    c.markDelivered(current);
+    expect(c.inbox()).toEqual([]);
     await c.dispose();
   });
 

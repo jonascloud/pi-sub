@@ -1,4 +1,5 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { interrupts, isUpdate } from "./outcome.ts";
 import type { TaskView } from "./coordinator.ts";
 import { ReportStore, type ReportRef } from "./report-store.ts";
 
@@ -6,6 +7,7 @@ import { ReportStore, type ReportRef } from "./report-store.ts";
 export const INLINE_BYTES = 2 * 1024;
 export const PREVIEW_BYTES = 512;
 export const ENVELOPE_BYTES = 8 * 1024;
+const MAX_PREVIEWS = 8;
 
 /** A UTF-8 prefix including its omission marker, without splitting a character. */
 export function excerpt(text: string, maxBytes: number): string {
@@ -27,8 +29,12 @@ export function oneLine(text: string, length = 160): string {
   return line.length > length ? `${line.slice(0, length - 1)}…` : line;
 }
 
-/** The authoritative snapshot and the model-facing preview share one format. */
-function snapshot(task: TaskView) {
+type Snapshot = Pick<
+  TaskView,
+  "id" | "description" | "status" | "response" | "error" | "unsent"
+>;
+
+function snapshot(task: Snapshot) {
   return {
     id: task.id,
     description: oneLine(task.description),
@@ -39,7 +45,7 @@ function snapshot(task: TaskView) {
   };
 }
 
-export function captureReport(task: TaskView, store: ReportStore) {
+export function captureReport(task: Snapshot, store: ReportStore) {
   const report = store.put(JSON.stringify(snapshot(task), null, 2), {
     pending: true,
   });
@@ -52,14 +58,40 @@ export function captureReport(task: TaskView, store: ReportStore) {
   };
 }
 
-function taskReport(task: TaskView) {
-  if (task.status === "accepted" && task.delivered)
+/** A small complete reply needs no lookup. Failures can carry separate evidence. */
+function update(task: TaskView) {
+  const { id, response, error, unsent, report } = task;
+  return {
+    id,
+    response: response || (error === undefined ? "" : undefined),
+    error,
+    unsent: unsent || undefined,
+    report:
+      report && (report.bytes > INLINE_BYTES || error !== undefined)
+        ? { id: report.id, bytes: report.bytes }
+        : undefined,
+  };
+}
+
+function commandResult(task: TaskView) {
+  const { id, status } = task;
+  if (isUpdate(task)) return { ...update(task), status };
+  if (status === "paused")
     return {
-      id: task.id,
-      status: task.status,
-      report: task.report && { id: task.report.id },
+      id,
+      status,
+      unsent: task.unsent || undefined,
+      error: task.error,
+      report: task.report,
     };
-  return { ...snapshot(task), report: task.report };
+  return { id, status };
+}
+
+function taskReport(task: TaskView) {
+  const { id, status, report } = task;
+  if (status === "accepted") return { id, status };
+  if (status === "stopped") return { id, status, report, error: task.error };
+  return { ...snapshot(task), report, delivered: task.delivered || undefined };
 }
 
 /** Transcript diagnostics contain only previews, never another full report. */
@@ -95,12 +127,61 @@ function envelope(
   summary: string,
   tasks: readonly TaskView[] = [],
 ) {
-  if (Buffer.byteLength(text) <= ENVELOPE_BYTES) return { content: text };
+  if (Buffer.byteLength(text) <= ENVELOPE_BYTES)
+    return { content: text, report: undefined, shown: tasks };
   const references = new Set(
     tasks.flatMap((task) => (task.report ? [task.report.id] : [])),
   );
   const report = store.put(text, { references });
-  return { content: JSON.stringify({ summary, report }), report };
+  return batchPreview(summary, report, tasks);
+}
+
+/** Prioritize decisions in the preview without reordering the cached batch. */
+function batchPreview(
+  summary: string,
+  report: ReportRef,
+  tasks: readonly TaskView[],
+) {
+  const rows = {
+    question: [] as TaskView[],
+    failure: [] as TaskView[],
+    other: [] as TaskView[],
+  };
+  let attentionCount = 0;
+  for (const task of tasks) {
+    const urgent = interrupts(task);
+    if (urgent) attentionCount++;
+    const bucket = !urgent
+      ? rows.other
+      : task.status === "question"
+        ? rows.question
+        : rows.failure;
+    if (bucket.length < MAX_PREVIEWS) bucket.push(task);
+  }
+  const shown = [...rows.question, ...rows.failure, ...rows.other].slice(
+    0,
+    MAX_PREVIEWS,
+  );
+  const urgent = shown
+    .slice(0, attentionCount)
+    .map(({ id, response, error }) =>
+      error === undefined
+        ? { id, response: excerpt(response, PREVIEW_BYTES) }
+        : { id, error: excerpt(error, 240) },
+    );
+  // Escapes count against the serialized budget, not the raw preview size.
+  while (urgent.length) {
+    const content = JSON.stringify({
+      summary,
+      report,
+      attentionCount,
+      attention: urgent,
+    });
+    if (Buffer.byteLength(content) <= ENVELOPE_BYTES)
+      return { content, report, shown };
+    urgent.pop();
+  }
+  return { content: JSON.stringify({ summary, report }), report, shown };
 }
 
 function taskHandoff(
@@ -110,7 +191,7 @@ function taskHandoff(
   label: string,
 ) {
   const failures = tasks.filter((task) => task.error !== undefined).length;
-  const { content, report } = envelope(
+  const { content, report, shown } = envelope(
     text,
     store,
     `${tasks.length} ${label}; ${failures} with errors.`,
@@ -119,7 +200,7 @@ function taskHandoff(
   return {
     content,
     details: {
-      tasks: (report ? tasks.slice(0, 8) : tasks).map(taskDetails),
+      tasks: shown.map(taskDetails),
       ...(report
         ? { report, count: tasks.length, statusCounts: countStatuses(tasks) }
         : {}),
@@ -127,18 +208,38 @@ function taskHandoff(
   };
 }
 
-export function toolResult(value: TaskView | TaskView[], store: ReportStore) {
+/** A join always shows the whole selection, but delivers only unseen outcomes.
+ * Freeze this projection before paging or acknowledging any of its entries. */
+export function prepareToolResult(
+  value: TaskView | TaskView[],
+  store: ReportStore,
+  mode: "inspect" | "wait" = "inspect",
+) {
   const tasks = Array.isArray(value) ? value : [value];
-  const text = JSON.stringify(
-    Array.isArray(value) ? tasks.map(taskReport) : taskReport(value),
+  const shown = tasks.map((t) =>
+    t.status === "accepted" || (mode === "wait" && !isUpdate(t))
+      ? { ...t, response: "", error: undefined, report: undefined }
+      : t,
   );
+  const payload =
+    mode === "wait"
+      ? {
+          states: shown.map((t) => t.status),
+          updates: shown.filter(isUpdate).map(update),
+        }
+      : Array.isArray(value)
+        ? shown.map(taskReport)
+        : commandResult(value);
   const { content, details } = taskHandoff(
-    text,
-    tasks,
+    JSON.stringify(payload),
+    shown,
     store,
     "subagent task results",
   );
-  return { content: [{ type: "text" as const, text: content }], details };
+  return {
+    result: { content: [{ type: "text" as const, text: content }], details },
+    handoff: shown,
+  };
 }
 
 export function reportLink(report: ReportRef): string {
@@ -146,18 +247,19 @@ export function reportLink(report: ReportRef): string {
 }
 
 function replyText(task: TaskView) {
-  const header = `Subagent ${task.id} (${oneLine(task.description)})`;
+  const { id, response, error, report, unsent } = update(task);
+  const header = `Subagent ${id} (${oneLine(task.description)})`;
   const body =
-    task.error === undefined
-      ? `${header}\n${task.response}`
-      : `${header} failed\n${task.error}${task.response ? `\n\nLast response:\n${task.response}` : ""}`;
-  return (
-    body +
-    (task.report &&
-    (task.report.bytes > INLINE_BYTES || task.error !== undefined)
-      ? `\n\n${reportLink(task.report)}`
-      : "")
-  );
+    error === undefined
+      ? `${header}\n${response}`
+      : `${header} failed\n${error}${response ? `\n\nLast response:\n${response}` : ""}`;
+  return [
+    body,
+    unsent ? `Unsent instructions: ${unsent}` : "",
+    report ? reportLink(report) : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export function replyBatch(tasks: readonly TaskView[], store: ReportStore) {

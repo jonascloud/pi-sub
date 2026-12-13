@@ -1,11 +1,18 @@
-import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { idSequence } from "./ids.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
   DEFAULT_MAX_WORKERS,
   isWorkerLimit,
   type ModelChoice,
 } from "./settings.ts";
+import {
+  interrupts,
+  isSettled,
+  isUpdate,
+  replyKind,
+  type OutcomeKind,
+} from "./outcome.ts";
 import { addUsage, usageDelta } from "./usage.ts";
 import { ReportStore, type ReportRef } from "./report-store.ts";
 import { captureReport, excerpt, oneLine, PREVIEW_BYTES } from "./reports.ts";
@@ -17,9 +24,12 @@ import {
   type WorkerReport,
 } from "./worker.ts";
 
-/** Ready and failed tasks hold a reply or an error and no process; a message continues either. */
-export type TaskStatus = "queued" | "active" | "paused" | "ready" | "failed";
+export type TaskStatus = "queued" | "active" | "paused" | OutcomeKind;
+// A delivery belongs to the exact outcome, even if storing its report failed.
+// Keep that identity local: neither the wire format nor Pi details need a receipt.
+const source = Symbol("outcome");
 export interface TaskView {
+  readonly [source]?: Readonly<Outcome>;
   id: string;
   description: string;
   execution: ModelChoice;
@@ -45,27 +55,50 @@ export interface Summary {
 }
 type Intent = "pause" | "redirect" | "stop";
 type Execution = {
+  status: "active";
   worker: Worker;
   input: string;
   intent?: Intent;
   done: Promise<void>;
+  started: number;
+  activity: string;
+  draft: string;
 };
-type Task = Omit<TaskView, "status" | "elapsedMs" | "unsent" | "execution"> & {
-  status: TaskStatus;
+type Outcome = {
+  status: OutcomeKind | "paused" | "stopped";
+  response: string;
+  error?: string;
+  report?: ReportRef;
+  delivered: boolean;
+};
+type Task = {
+  id: string;
+  description: string;
   options: WorkerOptions;
+  sessionFile: string;
+  session: "new" | "saved" | "lost";
   pending: string[];
-  run?: Execution;
+  state: { status: "queued" } | Execution | Outcome;
   stopping?: boolean;
+  elapsed: number;
+  turns: number;
+  toolUses: number;
   usage?: Usage;
+  tokens: number;
   inputTokens: number;
   outputTokens: number;
-  /** A lost session cannot be continued. */
-  session: "new" | "saved" | "lost";
-  elapsed: number;
-  activeSince?: number;
 };
-export function isSettled(status: TaskView["status"]): boolean {
-  return status === "ready" || status === "failed";
+
+function afterExit(
+  intent: Intent | undefined,
+  report: WorkerReport,
+  hasPending: boolean,
+) {
+  if (intent === "stop") return "stopped";
+  if (report.error) return "failed";
+  if (report.interrupted || hasPending)
+    return intent === "redirect" ? "queued" : "paused";
+  return replyKind(report.text);
 }
 
 function workerLimit(limit: number): number {
@@ -77,7 +110,10 @@ function workerLimit(limit: number): number {
 /** A task owns a native session; each admitted execution owns a fresh process. */
 export class Coordinator {
   readonly reports = new ReportStore();
+  private readonly nextId = idSequence("t");
   private tasks = new Map<string, Task>();
+  private active = 0;
+  private joins = new Set<() => void>();
   private usage?: Usage;
   private totals: Summary = { inputTokens: 0, outputTokens: 0 };
   private listeners = new Set<() => void>();
@@ -91,13 +127,16 @@ export class Coordinator {
     options: {
       maxWorkers?: number;
       createWorker?: typeof createWorker;
-      /** A task became ready or failed on its own. */
+      /** A task produced a new outcome on its own. */
       onSettled?: () => void;
     } = {},
   ) {
     this.max = workerLimit(options.maxWorkers ?? DEFAULT_MAX_WORKERS);
     this.factory = options.createWorker ?? createWorker;
     this.onSettled = options.onSettled;
+  }
+  get running(): boolean {
+    return this.active !== 0;
   }
   get maxWorkers(): number {
     return this.max;
@@ -114,7 +153,8 @@ export class Coordinator {
       this.listeners.delete(listener);
     };
   }
-  private emit() {
+  private emit(checkJoins = false) {
+    if (checkJoins) for (const check of this.joins) check();
     for (const listener of this.listeners) {
       try {
         listener();
@@ -134,8 +174,11 @@ export class Coordinator {
       throw new Error("Task IDs must be unique");
     return ids.map((id) => this.task(id));
   }
-  private view(t: Task, status: TaskView["status"] = t.status): TaskView {
+  private view(t: Task, status: TaskView["status"] = t.state.status): TaskView {
+    const run = t.state.status === "active" ? t.state : undefined;
+    const outcome = "response" in t.state ? t.state : undefined;
     return {
+      [source]: outcome,
       id: t.id,
       description: t.description,
       execution: {
@@ -145,37 +188,34 @@ export class Coordinator {
       },
       sessionFile: t.sessionFile,
       status,
-      activity: t.activity,
+      activity: run?.activity ?? "",
       turns: t.turns,
       toolUses: t.toolUses,
       tokens: t.tokens,
-      elapsedMs:
-        t.elapsed +
-        (t.activeSince === undefined ? 0 : Date.now() - t.activeSince),
+      elapsedMs: t.elapsed + (run ? Date.now() - run.started : 0),
       // A worker winding down cannot answer the input waiting behind it.
-      response: t.run && t.pending.length ? "" : t.response,
-      ...(t.error === undefined ? {} : { error: t.error }),
-      ...(t.report === undefined ? {} : { report: { ...t.report } }),
+      response:
+        outcome?.response ?? (t.pending.length ? "" : (run?.draft ?? "")),
+      error: outcome?.error,
+      report: outcome?.report && { ...outcome.report },
       unsent: t.pending.length,
-      delivered: t.delivered,
+      delivered: outcome?.delivered ?? false,
     };
   }
-  private status(t: Task, status: TaskStatus) {
-    if (status !== "active" && t.activeSince !== undefined) {
-      t.elapsed += Date.now() - t.activeSince;
-      t.activeSince = undefined;
-    }
-    if (status === "active") t.activeSince ??= Date.now();
-    if (status === "queued") {
-      // A new execution supersedes the current outcome, but not its cached report.
-      if (t.report) this.reports.release(t.report.id);
-      t.response = "";
-      t.error = undefined;
-      t.report = undefined;
-      t.delivered = false;
-    }
-    t.status = status;
+  private queue(t: Task) {
+    // A follow-up supersedes the whole outcome, not its cached report.
+    if ("report" in t.state && t.state.report)
+      this.reports.release(t.state.report.id);
+    t.state = { status: "queued" };
     this.emit();
+  }
+  /** New outcomes in creation order; do not materialize every old task at every boundary. */
+  inbox(): TaskView[] {
+    const tasks: TaskView[] = [];
+    for (const t of this.tasks.values()) {
+      if (isUpdate(t.state)) tasks.push(this.view(t));
+    }
+    return tasks;
   }
   /** Tasks in creation order. */
   list(): TaskView[] {
@@ -199,11 +239,13 @@ export class Coordinator {
     prompt: string;
     description: string;
     worker: WorkerOptions;
+    maxWorkers?: number;
   }): string {
     if (this.disposed) throw new Error("Coordinator disposed");
     if (!request.prompt.trim())
       throw new Error("Task prompt must not be empty");
-    const id = randomUUID();
+    const limit = workerLimit(request.maxWorkers ?? this.max);
+    const id = this.nextId();
     this.tasks.set(id, {
       id,
       description: oneLine(request.description),
@@ -212,13 +254,10 @@ export class Coordinator {
         request.worker.sessionDir,
         `${id}.jsonl`,
       ),
-      status: "queued",
-      activity: "",
+      state: { status: "queued" },
       turns: 0,
       toolUses: 0,
       tokens: 0,
-      response: "",
-      delivered: false,
       options: request.worker,
       pending: [request.prompt],
       inputTokens: 0,
@@ -226,20 +265,21 @@ export class Coordinator {
       session: "new",
       elapsed: 0,
     });
+    this.max = limit;
     this.emit();
     this.admit();
     return id;
+  }
+  private nextQueued() {
+    for (const task of this.tasks.values())
+      if (task.state.status === "queued" && !task.stopping) return task;
   }
   private admit() {
     if (this.disposed || this.admitting) return;
     this.admitting = true;
     try {
-      while (!this.disposed) {
-        const tasks = [...this.tasks.values()];
-        if (tasks.filter((t) => t.run).length >= this.max) return;
-        const t = tasks.find(
-          (task) => task.status === "queued" && !task.stopping,
-        );
+      while (!this.disposed && this.active < this.max) {
+        const t = this.nextQueued();
         if (!t) return;
         const worker = this.factory(
           t.options,
@@ -251,6 +291,10 @@ export class Coordinator {
         );
         const input = t.pending.join("\n\n");
         const run: Execution = {
+          status: "active",
+          started: Date.now(),
+          activity: "",
+          draft: "",
           worker,
           input,
           done: worker.run(input).then((report) => {
@@ -259,16 +303,17 @@ export class Coordinator {
           }),
         };
         t.pending = [];
-        t.run = run;
-        t.activity = "";
-        this.status(t, "active");
+        t.state = run;
+        this.active++;
+        this.emit();
       }
     } finally {
       this.admitting = false;
     }
   }
   private event(t: Task, run: Execution, event: WorkerEvent) {
-    if (this.disposed || t.run !== run) return;
+    if (this.disposed || t.state !== run) return;
+    const previous = run.activity;
     if (event.type === "turn_end") t.turns++;
     else if (event.type === "tool_execution_end") t.toolUses++;
     else if (event.type === "tool_execution_start") {
@@ -281,9 +326,9 @@ export class Coordinator {
         ls: "lst",
         grep: "fnd",
       };
-      t.activity = names[event.toolName] ?? "wrk";
+      run.activity = names[event.toolName] ?? "wrk";
     } else if (event.type === "message_update") {
-      t.activity = event.assistantMessageEvent.type.startsWith("thinking")
+      run.activity = event.assistantMessageEvent.type.startsWith("thinking")
         ? "thk"
         : "txt";
     } else if (
@@ -294,16 +339,26 @@ export class Coordinator {
         .filter((part) => part.type === "text")
         .map((part) => part.text)
         .join("\n");
-      if (text) t.response = excerpt(text, PREVIEW_BYTES);
-      t.tokens += event.message.usage?.totalTokens ?? 0;
-      t.inputTokens += event.message.usage?.input ?? 0;
-      t.outputTokens += event.message.usage?.output ?? 0;
+      const draft = text ? excerpt(text, PREVIEW_BYTES) : run.draft;
+      const { usage } = event.message;
+      t.tokens += usage?.totalTokens ?? 0;
+      t.inputTokens += usage?.input ?? 0;
+      t.outputTokens += usage?.output ?? 0;
+      if (
+        (!t.pending.length && draft !== run.draft) ||
+        usage?.input ||
+        usage?.output
+      ) {
+        run.draft = draft;
+        this.emit();
+      }
+      return;
     }
-    this.emit();
+    if (previous !== run.activity) this.emit();
   }
   private ended(t: Task, run: Execution, report: WorkerReport) {
-    t.run = undefined;
-    t.activity = "";
+    this.active--;
+    t.elapsed += Date.now() - run.started;
     // Only new input supersedes this run, not replay of its own unsaved input.
     const superseded = t.pending.length > 0;
     if (report.sessionLost) t.session = "lost";
@@ -325,42 +380,48 @@ export class Coordinator {
       report.error +
         (t.session === "lost" ? "; the session cannot continue" : "");
     if (this.disposed) return;
-    const stopping = run.intent === "stop";
-    let finalStatus: TaskStatus = report.error
-      ? "failed"
-      : report.interrupted || t.pending.length
-        ? run.intent === "redirect"
-          ? "queued"
-          : "paused"
-        : "ready";
+    const status = afterExit(run.intent, report, t.pending.length > 0);
     try {
       const captured = captureReport(
         {
-          ...this.view(t, stopping ? "stopped" : finalStatus),
+          id: t.id,
+          description: t.description,
+          status,
+          unsent: t.pending.length,
           response: report.text,
           error: failure,
         },
         this.reports,
       );
-      t.response = superseded ? "" : captured.response;
-      t.error =
-        superseded && failure
-          ? `Follow-up not sent: ${t.session === "lost" ? "the session cannot continue" : "the previous execution failed"}. See the execution report.`
-          : captured.error;
-      t.report = captured.report;
+      if (status === "queued") {
+        this.reports.release(captured.report.id);
+        t.state = { status };
+      } else {
+        t.state = {
+          status,
+          delivered: false,
+          response: superseded ? "" : captured.response,
+          error:
+            superseded && failure
+              ? `Follow-up not sent: ${t.session === "lost" ? "the session cannot continue" : "the previous execution failed"}. See the execution report.`
+              : captured.error,
+          report: captured.report,
+        };
+      }
     } catch (error) {
-      t.response = superseded ? "" : excerpt(report.text, PREVIEW_BYTES);
-      t.error = excerpt(
-        `${superseded ? "Follow-up not sent. " : ""}Report capture failed: ${String(error)}${failure ? `; ${failure}` : ""}`,
-        240,
-      );
-      t.report = undefined;
-      if (finalStatus === "ready" || finalStatus === "queued")
-        finalStatus = "failed";
+      t.state = {
+        status: status === "paused" || status === "stopped" ? status : "failed",
+        delivered: false,
+        response: superseded ? "" : excerpt(report.text, PREVIEW_BYTES),
+        error: excerpt(
+          `${superseded ? "Follow-up not sent. " : ""}Report capture failed: ${String(error)}${failure ? `; ${failure}` : ""}`,
+          240,
+        ),
+      };
     }
-    if (stopping) return; // Its stop removes it.
-    this.status(t, finalStatus);
-    if (isSettled(t.status)) {
+    if (t.state.status === "stopped") return; // Its stop removes it.
+    this.emit(t.state.status !== "queued");
+    if (isSettled(t.state.status)) {
       try {
         this.onSettled?.();
       } catch {
@@ -371,8 +432,8 @@ export class Coordinator {
   }
   /** Ends the exact execution; the intent decides what its task becomes. */
   private async end(t: Task, intent: Intent): Promise<void> {
-    const run = t.run;
-    if (!run) return;
+    const run = t.state;
+    if (run.status !== "active") return;
     if (
       run.intent !== "stop" &&
       (intent !== "redirect" || run.intent !== "pause")
@@ -385,15 +446,14 @@ export class Coordinator {
   async message(id: string, text: string): Promise<void> {
     if (!text.trim()) throw new Error("Message must not be empty");
     const t = this.task(id);
-    if (t.stopping || t.run?.intent === "stop")
-      throw new Error("Task is stopping");
+    if (t.stopping) throw new Error("Task is stopping");
     if (t.session === "lost")
       throw new Error(
         "Task cannot continue: its session is lost. Stop it and start a new task if the work is still needed.",
       );
     t.pending.push(text);
-    if (t.run) return this.end(t, "redirect");
-    this.status(t, "queued");
+    if (t.state.status === "active") return this.end(t, "redirect");
+    this.queue(t);
     this.admit();
   }
   /** Resolve the whole selection before an action can change any task. */
@@ -407,29 +467,30 @@ export class Coordinator {
             (t) =>
               action === "stop" ||
               (action === "continue"
-                ? t.status === "paused"
-                : t.status === "active" || t.status === "queued"),
+                ? t.state.status === "paused"
+                : t.state.status === "active" || t.state.status === "queued"),
           )
         : this.group(target);
     if (action === "continue") {
       for (const t of tasks) {
         if (t.stopping) throw new Error(`Task is stopping: ${t.id}`);
-        if (t.status !== "paused")
+        if (t.state.status !== "paused")
           throw new Error(`Task is not paused: ${t.id}`);
       }
       for (const t of tasks) {
         if (!t.pending.length) t.pending.push("Continue the task.");
-        this.status(t, "queued");
+        this.queue(t);
       }
       this.admit();
     } else if (action === "pause") {
-      await Promise.all(
-        tasks.map((t) =>
-          t.status === "queued"
-            ? this.status(t, "paused")
-            : this.end(t, "pause"),
-        ),
-      );
+      let paused = false;
+      const pausing = tasks.map((t) => {
+        if (t.state.status !== "queued") return this.end(t, "pause");
+        t.state = { status: "paused", response: "", delivered: false };
+        paused = true;
+      });
+      if (paused) this.emit(true);
+      await Promise.all(pausing);
     } else {
       for (const t of tasks) t.stopping = true;
       await Promise.all(tasks.map((t) => this.end(t, "stop")));
@@ -447,36 +508,40 @@ export class Coordinator {
       this.totals.outputTokens += t.outputTokens;
     }
     if (!removed) return;
-    this.emit();
+    this.emit(true);
     this.admit();
   }
   /** Removes the group only if every reply or failure needs no follow-up. */
   acceptMany(ids: readonly string[]): TaskView[] {
     const tasks = this.group(ids);
-    const unsettled = tasks.find((t) => !isSettled(t.status));
-    if (unsettled)
-      throw new Error(
-        `Cannot accept a ${unsettled.status} task; stop it instead`,
-      );
+    for (const t of tasks) {
+      if (t.stopping || !("delivered" in t.state) || !isSettled(t.state.status))
+        throw new Error(
+          `Cannot accept a ${t.stopping ? "stopping" : t.state.status} task; stop it instead`,
+        );
+      if (!t.state.delivered)
+        throw new Error(
+          `Cannot accept an undelivered result: ${t.id}. Read it first.`,
+        );
+    }
     const accepted = tasks.map((t) => this.view(t, "accepted"));
     this.remove(tasks);
     return accepted;
   }
-  markDelivered(view: TaskView): void {
-    if (view.report) this.reports.release(view.report.id);
-    const t = this.tasks.get(view.id);
-    if (
-      !t ||
-      !isSettled(view.status) ||
-      !isSettled(t.status) ||
-      t.delivered ||
-      t.report?.id !== view.report?.id
-    )
-      return;
-    t.delivered = true;
-    this.emit();
+  /** One handoff folds the exact outcomes it included, never their replacements. */
+  markDelivered(views: readonly TaskView[]): void {
+    let changed = false;
+    for (const view of views) {
+      if (view.report) this.reports.release(view.report.id);
+      const outcome = view[source];
+      const task = this.tasks.get(view.id);
+      if (!outcome || task?.state !== outcome || !isUpdate(outcome)) continue;
+      task.state = { ...outcome, delivered: true };
+      changed = true;
+    }
+    if (changed) this.emit();
   }
-  /** Observes until all tasks settle, any task pauses, or the timeout. */
+  /** Join the group unless a new question, failure, pause or deadline intervenes. */
   async wait(
     ids: readonly string[],
     signal?: AbortSignal,
@@ -485,7 +550,7 @@ export class Coordinator {
     const tasks = this.group(ids);
     return new Promise((resolve, reject) => {
       const finish = (act: () => void) => {
-        unsubscribe();
+        this.joins.delete(check);
         signal?.removeEventListener("abort", abort);
         clearTimeout(timer);
         act();
@@ -496,14 +561,16 @@ export class Coordinator {
           finish(() => reject(new Error(`Task was removed: ${removed.id}`)));
         else if (
           timedOut ||
-          tasks.some((t) => t.status === "paused") ||
-          tasks.every((t) => isSettled(t.status))
+          tasks.some(
+            ({ state }) => state.status === "paused" || interrupts(state),
+          ) ||
+          tasks.every((t) => isSettled(t.state.status))
         )
           finish(() => resolve(tasks.map((t) => this.view(t))));
       };
       const abort = () =>
         finish(() => reject(new DOMException("Wait aborted", "AbortError")));
-      const unsubscribe = this.subscribe(() => check());
+      this.joins.add(check);
       const timer =
         timeoutMs === undefined
           ? undefined
@@ -525,6 +592,6 @@ export class Coordinator {
     this.tasks.clear();
     this.reports.dispose();
     this.usage = undefined;
-    this.emit();
+    this.emit(true);
   }
 }

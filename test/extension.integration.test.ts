@@ -81,8 +81,8 @@ async function host({
     if (m?.role !== "toolResult") throw Error(`Missing ${name} result`);
     return m;
   };
-  const result = async () => {
-    const m = await lastTool("sub_result");
+  const toolJson = async (name: string) => {
+    const m = await lastTool(name);
     expect(m.isError).toBe(false);
     return JSON.parse(m.content.find((p) => p.type === "text")!.text);
   };
@@ -111,7 +111,20 @@ async function host({
     release: () => writeFile(gate, ""),
     ask,
     lastTool,
-    result,
+    toolJson,
+    result: () => toolJson("sub_result"),
+    start: async (scenario = "start") => {
+      await ask(scenario);
+      return (await toolJson("sub_task")) as { id: string; status: string };
+    },
+    waitWithRelease: async (ids: string[], file: string) => {
+      const waiting = nextResultCall(client);
+      const joining = ask(`wait:${ids.join(",")}`);
+      await Promise.race([waiting, joining]);
+      await writeFile(join(cwd, file), "");
+      await joining;
+      return toolJson("sub_result");
+    },
     journal,
     replies,
     pid,
@@ -130,6 +143,13 @@ function nextEvent(
     });
     onTestFinished(off);
   });
+}
+
+function nextResultCall(client: RpcClient) {
+  return nextEvent(
+    client,
+    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
+  );
 }
 
 async function settings(
@@ -160,8 +180,8 @@ async function settings(
 
 test("changing the subagent model affects only new tasks, not the parent or a continuation", async () => {
   const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
-  await h.ask("read-via-wait");
-  const [first] = await h.result();
+  const first = await h.start();
+  await h.ask(`wait:${first.id}`);
   const original = await h.journal();
   const offered: string[][] = [];
   await settings(h.client, "WORKER-TEST/oth", (options) => {
@@ -174,15 +194,16 @@ test("changing the subagent model affects only new tasks, not the parent or a co
     model: "other",
     thinking: "high",
   });
-  await h.ask("refine-task");
-  await h.ask("accept");
-  expect(await h.result()).toMatchObject([
-    { id: first.id, status: "accepted" },
-  ]);
-  await h.ask("delegate");
-  const [fresh] = await h.result();
-  expect(fresh.status).toBe("accepted");
+  await h.ask(`refine-task:${first.id}`);
+  expect(await h.toolJson("sub_message")).toMatchObject({ id: first.id });
+  await h.ask(`wait:${first.id}`);
+  await h.ask(`finish:${first.id}`);
+  expect(await h.result()).toEqual([{ id: first.id, status: "accepted" }]);
+  const fresh = await h.start();
   expect(fresh.id).not.toBe(first.id);
+  await h.ask(`wait:${fresh.id}`);
+  await h.ask(`finish:${fresh.id}`);
+  expect(await h.result()).toEqual([{ id: fresh.id, status: "accepted" }]);
   expect(await h.client.getState()).toMatchObject({
     model: { id: "fake" },
     thinkingLevel: "off",
@@ -225,39 +246,91 @@ test.each([
   20000,
 );
 
-test("joined finish is all-or-nothing; a failed task's report survives acceptance but not a new session", async () => {
+test("a new question interrupts a join but does not interrupt or repeat on later joins", async () => {
   const h = await host();
-  await h.ask("start-gated");
-  await h.ask("inspect");
-  const [{ id: gated }] = await h.result();
-  await h.ask("failure");
-  const [failed] = await h.result();
-  expect(failed.status).toBe("failed");
-  expect(failed.error).not.toContain("END_OF_FAILURE_REPORT");
+  const { id: slow } = await h.start("start-large");
+  const { id: asking } = await h.start("question");
+  const question = { id: asking, response: "NEEDS_INPUT: Which API?" };
+  expect(
+    await h.waitWithRelease([slow, asking], "release-question"),
+  ).toMatchObject({
+    states: ["active", "question"],
+    updates: [question],
+  });
 
-  // Reverse creation order and put the settled task first to catch partial removal.
-  const finish = `finish:${failed.id},${gated}`;
-  await h.ask(finish);
+  await h.ask(`inspect:${asking},${slow}`);
+  expect(await h.result()).toMatchObject([
+    { ...question, status: "question", delivered: true },
+    { id: slow, status: "active" },
+  ]);
+  expect(
+    await h.waitWithRelease([asking, slow], "release-child"),
+  ).toMatchObject({
+    states: ["question", "ready"],
+    updates: [
+      {
+        id: slow,
+        response: expect.stringContaining("oversized response"),
+        report: { id: expect.any(String), bytes: expect.any(Number) },
+      },
+    ],
+  });
+  expect(await h.replies()).toHaveLength(0);
+
+  await h.ask(`refine-task:${asking}`);
+  expect(await h.toolJson("sub_message")).toMatchObject({ id: asking });
+  await h.ask(`wait:${asking}`);
+  await h.ask(`finish:${slow},${asking}`);
+  expect(await h.result()).toEqual([
+    { id: slow, status: "accepted" },
+    { id: asking, status: "accepted" },
+  ]);
+}, 30000);
+
+test("a new failure interrupts a join; explicit finish is atomic and retains the report until session replacement", async () => {
+  const h = await host();
+  const { id: gated } = await h.start("start-gated");
+  const { id: failed } = await h.start("failure");
+  const ids = `${failed},${gated}`;
+  const failure = await h.waitWithRelease([failed, gated], "release-failure");
+  expect(failure).toMatchObject({
+    states: ["failed", "active"],
+    updates: [
+      {
+        id: failed,
+        error: expect.any(String),
+        report: { id: expect.any(String), bytes: expect.any(Number) },
+      },
+    ],
+  });
+  const [{ error, report }] = failure.updates;
+  expect(error).not.toContain("END_OF_FAILURE_REPORT");
+
+  // Put the settled task first to catch partial removal.
+  await h.ask(`finish:${ids}`);
   expect((await h.lastTool("sub_result")).isError).toBe(true);
-  await h.ask(`${finish}:0`);
-  expect(await h.result()).toMatchObject([
-    { id: failed.id, status: "failed" },
-    { id: gated, status: "active" },
-  ]);
+  await h.ask(`wait:${ids}:0`);
+  expect(await h.result()).toEqual({
+    states: ["failed", "active"],
+    updates: [],
+  });
+  expect(
+    await h.waitWithRelease([failed, gated], "release-child"),
+  ).toMatchObject({
+    states: ["failed", "ready"],
+    updates: [{ id: gated, response: "fake response" }],
+  });
 
-  const waiting = nextEvent(
-    h.client,
-    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
-  );
-  const settled = h.ask(`${finish}:15`);
-  await Promise.race([waiting, settled]);
-  await h.release();
-  await settled;
-  expect(await h.result()).toMatchObject([
-    { id: failed.id, status: "accepted", report: { id: failed.report.id } },
-    { id: gated, status: "accepted", response: "fake response" },
+  for (const invalid of [`finish-with-wait:${ids}`, `finish:${ids}:0`]) {
+    await h.ask(invalid);
+    expect((await h.lastTool("sub_result")).isError).toBe(true);
+  }
+  await h.ask(`finish:${ids}`);
+  expect(await h.result()).toEqual([
+    { id: failed, status: "accepted" },
+    { id: gated, status: "accepted" },
   ]);
-  for (const id of [failed.id, gated]) {
+  for (const id of [failed, gated]) {
     await h.ask(`inspect:${id}`);
     expect(await h.lastTool("sub_result")).toMatchObject({
       isError: true,
@@ -265,7 +338,7 @@ test("joined finish is all-or-nothing; a failed task's report survives acceptanc
     });
   }
 
-  const page = `report:${failed.report.id}:${failed.report.bytes - 100}`;
+  const page = `report:${report.id}:${report.bytes - 100}`;
   await h.ask(page);
   expect((await h.lastTool("sub_result")).content).toEqual([
     { type: "text", text: expect.stringContaining("END_OF_FAILURE_REPORT") },
@@ -286,13 +359,22 @@ test("a saved slot limit gates new tasks; raising it admits queued work without 
     );
   await limit(1);
   await h.client.newSession();
-  await h.ask("start");
-  await h.ask("start");
+  const { id: active } = await h.start();
+  const queued = await h.start();
+  expect(queued).toEqual({ id: expect.any(String), status: "queued" });
   expect((await h.lastTool("sub_task")).details).toMatchObject({
-    tasks: [{ status: "queued" }],
+    tasks: [queued],
   });
   const externalLimit = JSON.stringify({ maxWorkers: 3 });
   await writeFile(h.limitConfig, externalLimit);
+  await h.ask("start-blank");
+  expect((await h.lastTool("sub_task")).isError).toBe(true);
+  await h.ask(`inspect:${queued.id},${active}`);
+  expect(await h.result()).toMatchObject([
+    queued,
+    { id: active, status: "active" },
+  ]);
+
   const offered: string[][] = [];
   await settings(h.client, "", (options) => {
     offered.push(options);
@@ -305,8 +387,8 @@ test("a saved slot limit gates new tasks; raising it admits queued work without 
     ],
   ]);
   expect(await readFile(h.limitConfig, "utf8")).toBe(externalLimit);
-  await h.ask("inspect");
-  expect(await h.result()).toMatchObject([{ status: "queued" }]);
+  await h.ask(`inspect:${queued.id}`);
+  expect(await h.result()).toMatchObject([queued]);
 
   await limit(2);
   await vi.waitFor(async () => {
@@ -346,16 +428,13 @@ test("concurrent replies arrive once in the parent's already scheduled turn", as
 
 test("steering releases a waiting parent; its child still delivers its reply once", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const waiting = nextEvent(
-    h.client,
-    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
-  );
+  const waiting = nextResultCall(h.client);
   await h.client.prompt("integration:read-via-wait");
   await waiting;
   const idle = h.client.waitForIdle(8000);
   expect(await h.client.steer("One more thing.")).toBe("queued");
   await idle;
-  expect(await h.result()).toMatchObject([{ status: "active" }]);
+  expect(await h.result()).toEqual({ states: ["active"], updates: [] });
   await h.release();
   await vi.waitFor(
     async () => expect(await h.replies()).toHaveLength(1),
@@ -365,10 +444,7 @@ test("steering releases a waiting parent; its child still delivers its reply onc
 
 test("aborting the parent does not stop the child or let its reply restart the parent", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const waiting = nextEvent(
-    h.client,
-    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
-  );
+  const waiting = nextResultCall(h.client);
   await h.client.prompt("integration:read-via-wait");
   await waiting;
   const child = await h.pid();
@@ -379,27 +455,24 @@ test("aborting the parent does not stop the child or let its reply restart the p
   await h.release();
   await vi.waitFor(() => expect(() => process.kill(child, 0)).toThrow(), 10000);
   expect(await h.replies()).toHaveLength(0);
-  await h.ask("inspect");
-  expect(await h.result()).toMatchObject([
-    { status: "ready", response: "fake response" },
-  ]);
+  const { id } = await h.toolJson("sub_task");
+  await h.ask(`wait:${id}`);
+  expect(await h.result()).toMatchObject({
+    states: ["ready"],
+    updates: [{ id, response: "fake response" }],
+  });
+  expect(await h.replies()).toHaveLength(0);
 }, 25000);
 
 test("stop never widens or partially applies an invalid selection", async () => {
   const h = await host();
-  const start = async () => {
-    await h.ask("start-gated");
-    const result = await h.lastTool("sub_task");
-    return JSON.parse(result.content.find((p) => p.type === "text")!.text)
-      .id as string;
-  };
   const stop = async (target: object) => {
     await h.ask(`control:${JSON.stringify({ action: "stop", ...target })}`);
     return h.lastTool("sub_control");
   };
-  const a = await start(),
-    b = await start(),
-    c = await start();
+  const { id: a } = await h.start("start-gated");
+  const { id: b } = await h.start("start-gated");
+  const { id: c } = await h.start("start-gated");
   for (const invalid of [
     { id: "" },
     { ids: [a], all: true },
@@ -424,8 +497,8 @@ test("operator pause stops the child and session replacement cleans up a resumed
   const journal = await h.journal();
   await h.client.prompt("/sub:pause");
   expect(() => process.kill(child, 0)).toThrow();
-  await h.ask("inspect");
-  expect(await h.result()).toMatchObject([{ status: "paused" }]);
+  await h.ask("wait");
+  expect(await h.result()).toEqual({ states: ["paused"], updates: [] });
   await rm(h.marker);
   await h.client.prompt("/sub:continue");
   const resumed = await h.pid();

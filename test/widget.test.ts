@@ -1,29 +1,26 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
+import { task as fixture } from "./fixtures/task.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionUIContext,
+  Theme,
+} from "@earendil-works/pi-coding-agent";
 import type { TaskView } from "../src/coordinator.ts";
-import { renderWidget } from "../src/widget.ts";
+import { mountWidget, renderWidget } from "../src/widget.ts";
 
 const theme = {
   fg: (_color: string, text: string) => text,
   bold: (text: string) => text,
 } as Pick<Theme, "fg" | "bold">;
-const task = (fields: Partial<TaskView> = {}): TaskView => ({
-  id: "a",
-  description: "Investigate",
-  sessionFile: "native.jsonl",
-  execution: { provider: "p", model: "m", thinking: "off" },
-  status: "active",
-  activity: "cmd",
-  turns: 7,
-  toolUses: 3,
-  tokens: 21,
-  elapsedMs: 65000,
-  response: "",
-  unsent: 0,
-  delivered: false,
-  ...fields,
-});
+const task = (fields: Partial<TaskView> = {}) =>
+  fixture({
+    description: "Investigate",
+    status: "active",
+    activity: "cmd",
+    elapsedMs: 65000,
+    response: "",
+    ...fields,
+  });
 const render = (tasks: TaskView[], width = 80, inputTokens = 12345) =>
   renderWidget(tasks, width, theme, { inputTokens, outputTokens: 678 });
 
@@ -33,33 +30,43 @@ test("delivered work is folded away while outstanding replies remain visible", (
     ...(["queued", "paused", "active"] as const).map((status) =>
       task({ status, description: `${status} continuation`, delivered: true }),
     ),
-    task({
-      status: "ready",
-      description: "Already delivered",
-      delivered: true,
-    }),
+    ...(["ready", "question", "failed"] as const).map((status) =>
+      task({ status, description: "Already delivered", delivered: true }),
+    ),
   ]).join("\n");
   expect(text).toContain("Important answer");
   for (const status of ["queued", "paused", "active"])
     expect(text).toContain(`${status} continuation`);
   expect(text).not.toContain("Already delivered");
-  expect(text).toContain("1 delivered");
+  expect(text).toContain("3 delivered");
 });
 
-test("keeps failures and pauses visible when there are more tasks than rows", () => {
+test("gives new questions, failures and pauses priority when rows are scarce", () => {
   const many = [
     ...Array.from({ length: 9 }, (_, i) =>
       task({ description: `Running ${i}` }),
     ),
     task({ status: "paused", description: "Paused" }),
     task({ status: "failed", description: "Broken", error: "exited 1" }),
+    task({
+      id: "t123456789012002",
+      status: "question",
+      response: "Which scope?",
+    }),
   ];
   const lines = render(many);
   expect(lines).toHaveLength(9);
-  expect(lines.slice(0, 5).join()).toMatch(/Running 0.*Running 4/);
-  expect(lines[5]).toContain("Paused");
-  expect(lines[6]).toContain("Broken · exited 1");
-  expect(lines[7]).toBe("  +4 more");
+  expect(lines.slice(0, 4).join()).toMatch(/Running 0.*Running 3/);
+  expect(lines[4]).toContain("Paused");
+  expect(lines[5]).toContain("Broken · exited 1");
+  expect(lines[6]).toMatch(/Question .*#2 · Investigate · Which scope\?/);
+  expect(lines[7]).toBe("  +5 more");
+
+  const crowded = render([
+    ...Array.from({ length: 8 }, () => many[10]!),
+    many[11]!,
+  ]);
+  expect(crowded.some((line) => line.includes("Which scope?"))).toBe(true);
   for (const width of [0, 1, 3, 10, 40])
     for (const line of render(many, width))
       expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -67,5 +74,55 @@ test("keeps failures and pauses visible when there are more tasks than rows", ()
     render([
       task({ description: "\x1b[31mRed\x07", response: "a\x1b]8;;x\x07b" }),
     ])[0],
-  ).toBe("  cmd  1:05 Red · ab");
+  ).toBe("  cmd  1:05 #1 · Red · ab");
+});
+
+test("widget notifications and clock ticks request renders without listing tasks", ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const requestRender = vi.fn();
+  let component: { render(width: number): string[] } | undefined;
+  const ui = {
+    theme,
+    setWidget(
+      _key: string,
+      factory: Parameters<ExtensionUIContext["setWidget"]>[1],
+    ) {
+      component = factory?.(
+        { requestRender } as unknown as Parameters<
+          NonNullable<typeof factory>
+        >[0],
+        theme as Theme,
+      );
+    },
+  } as ExtensionUIContext;
+  const list = vi.fn(() => [task()]);
+  const unsubscribe = vi.fn();
+  let notify!: () => void;
+  const coordinator = {
+    list,
+    running: true,
+    summary: () => ({ inputTokens: 0, outputTokens: 0 }),
+    subscribe(listener: () => void) {
+      notify = listener;
+      return unsubscribe;
+    },
+  };
+  const unmount = mountWidget(ui, coordinator);
+  requestRender.mockClear();
+  vi.advanceTimersByTime(1000);
+  expect(requestRender).toHaveBeenCalledTimes(1);
+  coordinator.running = false;
+  notify();
+  vi.advanceTimersByTime(1000);
+  expect(requestRender).toHaveBeenCalledTimes(2);
+  expect(list).not.toHaveBeenCalled();
+  component!.render(80);
+  expect(list).toHaveBeenCalledOnce();
+  unmount();
+  expect(unsubscribe).toHaveBeenCalledOnce();
 });

@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "vitest";
 import type { TaskView } from "../src/coordinator.ts";
+import { task } from "./fixtures/task.ts";
 import { ReportStore } from "../src/report-store.ts";
 import {
   captureReport,
@@ -10,7 +11,7 @@ import {
   replyBatch,
   sanitize,
   errorResult,
-  toolResult,
+  prepareToolResult,
 } from "../src/reports.ts";
 
 let store = new ReportStore();
@@ -18,23 +19,8 @@ afterEach(() => {
   store.dispose();
   store = new ReportStore();
 });
-const task: TaskView = {
-  id: "task-1",
-  description: "Review changes",
-  execution: { provider: "p", model: "m", thinking: "off" },
-  sessionFile: "native.jsonl",
-  status: "ready",
-  activity: "",
-  turns: 1,
-  toolUses: 0,
-  tokens: 1,
-  elapsedMs: 1,
-  response: "Question?\nImportant detail.",
-  unsent: 0,
-  delivered: false,
-};
-const capture = (fields: Partial<TaskView> = {}) => {
-  const value = { ...task, ...fields };
+const capture = (fields: Partial<TaskView>) => {
+  const value = task(fields);
   return { ...value, ...captureReport(value, store) };
 };
 function complete(id: string) {
@@ -58,7 +44,7 @@ test("one envelope budget bounds batches and metadata, including JSON escape exp
       status: "failed",
     }),
   );
-  const result = toolResult(tasks, store);
+  const { result } = prepareToolResult(tasks, store);
   const batch = replyBatch(tasks, store);
   for (const text of [result.content[0]!.text, batch.content]) {
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
@@ -81,6 +67,75 @@ test("one envelope budget bounds batches and metadata, including JSON escape exp
   expect(complete(JSON.parse(error.content[0]!.text).report.id)).toBe(
     "e".repeat(100000),
   );
+});
+
+test("oversized handoffs lead with new questions, then failures, without reordering the full report", () => {
+  const tasks = [
+    capture({
+      id: "seen",
+      status: "question",
+      delivered: true,
+      response: "NEEDS_INPUT: Already delivered",
+    }),
+    ...Array.from({ length: 30 }, (_, i) =>
+      capture({
+        id: "failure-" + i,
+        status: "failed",
+        error: "\0".repeat(512),
+      }),
+    ),
+    capture({
+      id: "ask",
+      status: "question",
+      response: "NEEDS_INPUT: Which API?",
+    }),
+  ];
+  const { result: tool } = prepareToolResult(tasks, store);
+  const batch = replyBatch(tasks, store);
+  for (const text of [tool.content[0]!.text, batch.content]) {
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
+    const { attentionCount, attention, report } = JSON.parse(text);
+    expect(attentionCount).toBe(31);
+    expect(attention[0]).toEqual({
+      id: "ask",
+      response: "NEEDS_INPUT: Which API?",
+    });
+    expect(attention[1].id).toBe("failure-0");
+    expect(attention.length).toBeLessThan(8); // JSON escapes expand each error.
+    const all = complete(report.id);
+    expect(all).toMatch(/failure-0.*Which API\?/s);
+  }
+  for (const { details } of [tool, batch])
+    expect(details.tasks[0]!.id).toBe("ask");
+});
+
+test("paging preserves which question was new beyond the preview", () => {
+  const questions = Array.from({ length: 10 }, (_, i) =>
+    capture({
+      id: String(i),
+      status: "question",
+      response: "NEEDS_INPUT: " + "x".repeat(950),
+    }),
+  );
+  for (const seen of [8, 9]) {
+    const tasks = questions.map((q, i) => ({ ...q, delivered: i === seen }));
+    const { result: wait } = prepareToolResult(tasks, store, "wait");
+    const { attentionCount, attention, report } = JSON.parse(
+      wait.content[0]!.text,
+    );
+    expect(attentionCount).toBe(9);
+    expect(attention).toHaveLength(8);
+    const { states, updates } = JSON.parse(complete(report.id));
+    expect(states).toEqual(tasks.map((t) => t.status));
+    expect(updates.map((u: { id: string }) => u.id)).toEqual(
+      tasks.filter((t) => !t.delivered).map((t) => t.id),
+    );
+    const { result: inspect } = prepareToolResult(tasks, store);
+    const rows = JSON.parse(complete(inspect.details.report!.id));
+    expect(
+      rows.filter((r: TaskView) => r.delivered).map((r: TaskView) => r.id),
+    ).toEqual([String(seen)]);
+  }
 });
 
 test("pages stay small even for escaped controls and preserve character boundaries", () => {

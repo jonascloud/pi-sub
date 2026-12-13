@@ -3,23 +3,23 @@ import type {
   Theme,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import {
-  isSettled,
-  type Coordinator,
-  type Summary,
-  type TaskView,
-} from "./coordinator.ts";
+import type { Coordinator, Summary, TaskView } from "./coordinator.ts";
+import { isSettled } from "./outcome.ts";
+import { taskLabel } from "./ids.ts";
 import { oneLine } from "./reports.ts";
 
 const maxRows = 8;
+const activityCodes: Partial<Record<TaskView["status"], string>> = {
+  question: "Question",
+  failed: "err",
+  ready: "rdy",
+  paused: "pse",
+  queued: "que",
+};
 const code = (task: TaskView) =>
-  ({
-    failed: "err",
-    ready: "rdy",
-    paused: "pse",
-    queued: "que",
-    active: task.activity || "thk",
-  })[task.status as string] ?? "";
+  task.status === "active"
+    ? task.activity || "thk"
+    : (activityCodes[task.status] ?? "");
 const time = (ms: number) => {
   const s = Math.floor(Math.max(0, ms) / 1000);
   const minutes = `${Math.floor(s / 60) % 60}:${String(s % 60).padStart(2, "0")}`;
@@ -38,11 +38,11 @@ const tokens = (n: number) =>
         : `${(n / 1_000_000).toFixed(1)}M`;
 // What needs the user first when rows are scarce.
 const urgency = (task: TaskView) =>
-  ["failed", "paused"].indexOf(task.status) + 1 || 3;
+  ["question", "failed", "paused"].indexOf(task.status) + 1 || 4;
 
 /**
- * Outstanding work: tasks still running, paused, or holding a reply or failure
- * the parent has not been handed. Delivered ones fold into a count.
+ * Outstanding work: unfinished tasks and outcomes the parent has not been
+ * handed. Delivered outcomes fold into a count.
  */
 export function renderWidget(
   tasks: readonly TaskView[],
@@ -68,10 +68,20 @@ export function renderWidget(
       : open;
   const lines = shown.map((task) => {
     const detail = oneLine(task.error ?? task.response, width);
+    const state =
+      task.status === "question"
+        ? "accent"
+        : task.status === "failed"
+          ? "error"
+          : "muted";
     const head = `  ${code(task).padEnd(3)} ${time(task.elapsedMs).padStart(5)} `;
+    const title = oneLine(
+      [taskLabel(task.id), task.description].filter(Boolean).join(" · "),
+      60,
+    );
     return truncateToWidth(
-      theme.fg(task.status === "failed" ? "error" : "muted", head) +
-        theme.bold(oneLine(task.description, 60)) +
+      theme.fg(state, head) +
+        theme.bold(title) +
         (detail ? theme.fg("muted", ` · ${detail}`) : ""),
       width,
     );
@@ -102,7 +112,7 @@ export function renderWidget(
 
 export function mountWidget(
   ui: ExtensionUIContext,
-  coordinator: Pick<Coordinator, "list" | "summary" | "subscribe">,
+  coordinator: Pick<Coordinator, "list" | "running" | "summary" | "subscribe">,
 ): () => void {
   let unmount = () => {};
   ui.setWidget(
@@ -111,10 +121,8 @@ export function mountWidget(
       // Elapsed time moves only while something runs.
       let clock: ReturnType<typeof setInterval> | undefined;
       const update = () => {
-        const running = coordinator
-          .list()
-          .some((task) => task.status === "active");
-        if (running) clock ??= setInterval(() => tui.requestRender(), 1000);
+        if (coordinator.running)
+          clock ??= setInterval(() => tui.requestRender(), 1000);
         else {
           clearInterval(clock);
           clock = undefined;
@@ -122,6 +130,7 @@ export function mountWidget(
         tui.requestRender();
       };
       const unsubscribe = coordinator.subscribe(update);
+      update();
       unmount = () => {
         unsubscribe();
         clearInterval(clock);

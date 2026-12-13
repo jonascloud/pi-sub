@@ -3,6 +3,8 @@ import type {
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { taskLabel } from "./ids.ts";
+import { isSettled } from "./outcome.ts";
 import {
   countStatuses,
   oneLine,
@@ -26,13 +28,14 @@ type Args = {
   wait?: boolean;
   finish?: boolean;
 };
-type Line = { text: string; style?: "title" | "error" | "muted" };
+type Line = { text: string; style?: "title" | "accent" | "error" | "muted" };
 type Theme = Parameters<MessageRenderer>[2];
 
 const labels: Record<string, string> = {
   queued: "Queued",
   active: "Active",
   paused: "Paused",
+  question: "Question",
   ready: "Ready",
   failed: "Failed",
   accepted: "Accepted",
@@ -40,14 +43,14 @@ const labels: Record<string, string> = {
 };
 
 type TaskGroup = {
-  tasks: TaskDetails[];
+  tasks?: TaskDetails[];
   count?: number;
   statusCounts?: ReturnType<typeof countStatuses>;
   report?: ReportRef;
 };
 
 function taskGroup(details: unknown): TaskGroup {
-  const group = details as Partial<TaskGroup> | undefined;
+  const group = details as TaskGroup | undefined;
   return {
     ...group,
     tasks: Array.isArray(group?.tasks)
@@ -57,12 +60,12 @@ function taskGroup(details: unknown): TaskGroup {
             typeof task.id === "string" &&
             typeof task.description === "string",
         )
-      : [],
+      : undefined,
   };
 }
 
 /** Collapsed rows are single truncated lines; expanded text wraps. */
-function rows(lines: () => Line[], theme: Theme, pad: number): Component {
+function rows(lines: Line[], theme: Theme, pad: number): Component {
   return {
     render(width) {
       const padding = " ".repeat(
@@ -70,7 +73,7 @@ function rows(lines: () => Line[], theme: Theme, pad: number): Component {
       );
       const room = Math.floor(width) - padding.length * 2;
       if (room < 1) return [];
-      return lines().map(({ text, style }) => {
+      return lines.map(({ text, style }) => {
         const line = truncateToWidth(oneLine(text, 4096), room);
         return (
           padding +
@@ -97,21 +100,23 @@ function wrapped(text: string, pad: number): Component {
   };
 }
 
-function mayHaveReply(status: TaskDetails["status"]): boolean {
-  return status === "ready" || status === "failed" || status === "accepted";
+function taskTitle(task: TaskDetails): Line {
+  return {
+    text: [labels[task.status] ?? "Task", taskLabel(task.id), task.description]
+      .filter(Boolean)
+      .join(" · "),
+    style: task.status === "question" ? "accent" : "title",
+  };
 }
 
 function taskSummary(task: TaskDetails): Line[] {
   return [
-    {
-      text: `${labels[task.status] ?? "Task"} · ${task.description || task.id.slice(0, 8)}`,
-      style: "title",
-    },
+    taskTitle(task),
     ...(typeof task.error === "string" && task.error
       ? [{ text: task.error, style: "error" as const }]
       : []),
     // A stopped or interrupted execution may contain text without a reply.
-    ...(mayHaveReply(task.status) &&
+    ...(isSettled(task.status) &&
     typeof task.preview === "string" &&
     task.preview
       ? [
@@ -127,12 +132,10 @@ function taskSummary(task: TaskDetails): Line[] {
   ];
 }
 
-function renderTaskGroup(
-  { tasks, count, statusCounts, report }: TaskGroup,
+function groupLines(
+  { tasks = [], count, statusCounts, report }: TaskGroup,
   expanded: boolean,
-  theme: Theme,
-  pad: number,
-): Component {
+): Line[] {
   const shown = tasks.length;
   const total = count ?? shown;
   const counts: Record<string, number | undefined> =
@@ -140,19 +143,17 @@ function renderTaskGroup(
   const overview = Object.entries(labels).flatMap(([status, label]) =>
     counts[status] ? [`${counts[status]} ${label.toLowerCase()}`] : [],
   );
-  // Older envelopes only have counts for the visible rows.
-  const size = !statusCounts && shown < total ? `${shown} of ${total}` : total;
-  const lines: Line[] = [
+  return [
     ...(total > 1
       ? [
           {
-            text: [`${size} tasks`, ...overview].join(" · "),
+            text: [`${total} tasks`, ...overview].join(" · "),
             style: "title" as const,
           },
         ]
       : []),
-    ...tasks.flatMap(taskSummary),
-    ...(statusCounts && shown < total
+    ...tasks.flatMap(expanded ? taskMetadata : taskSummary),
+    ...(shown < total
       ? [
           {
             text: `Showing ${shown} of ${total} tasks`,
@@ -162,20 +163,59 @@ function renderTaskGroup(
       : []),
     ...(report ? [{ text: reportLink(report), style: "muted" as const }] : []),
   ];
-  return expanded
-    ? wrapped(lines.map((line) => line.text).join("\n"), pad)
-    : rows(() => lines, theme, pad);
 }
 
-function details(task: TaskDetails): string {
+function taskMetadata(task: TaskDetails): Line[] {
   return [
-    `Task: ${task.description}`,
-    `ID: ${task.id}`,
-    task.execution,
-    `Session: ${task.sessionFile}`,
-    ...(task.report ? [reportLink(task.report)] : []),
-    `${task.elapsedMs} ms · ${task.turns} turns · ${task.toolUses} tools · ${task.tokens} tokens`,
-  ].join("\n");
+    taskTitle(task),
+    { text: `ID: ${task.id}` },
+    { text: task.execution },
+    { text: `Session: ${task.sessionFile}` },
+    {
+      text: `${task.elapsedMs} ms · ${task.turns} turns · ${task.toolUses} tools · ${task.tokens} tokens`,
+    },
+    ...(task.unsent ? [{ text: `Unsent instructions: ${task.unsent}` }] : []),
+    ...(task.report ? [{ text: reportLink(task.report) }] : []),
+  ];
+}
+
+type Content =
+  string | readonly ({ type: "text"; text: string } | { type: "image" })[];
+
+function renderDelivery(
+  content: Content,
+  details: unknown,
+  { expanded, outputPad }: { expanded: boolean; outputPad: number },
+  theme: Theme,
+  isError = false,
+): Component {
+  const group = taskGroup(details);
+  const lines = groupLines(group, expanded);
+  if (!expanded && !isError && (lines.length || group.tasks))
+    return rows(
+      lines.length ? lines : [{ text: "No tasks", style: "muted" }],
+      theme,
+      outputPad,
+    );
+
+  const text =
+    typeof content === "string"
+      ? content
+      : content
+          .flatMap((part) => (part.type === "text" ? [part.text] : []))
+          .join("\n");
+  if (expanded) {
+    const metadata = lines.map((line) => line.text).join("\n");
+    return wrapped([text, metadata].filter(Boolean).join("\n\n"), outputPad);
+  }
+  return rows(
+    [
+      { text: oneLine(text) || "No tasks", style: isError ? "error" : "muted" },
+      ...lines,
+    ],
+    theme,
+    outputPad,
+  );
 }
 
 /** Requests name the action; results name the confirmed state. */
@@ -189,9 +229,7 @@ export function taskToolRenderers(tool: Tool): ToolRenderers {
         sub_result: args.report
           ? "Read report"
           : args.wait
-            ? args.finish
-              ? "Wait and accept"
-              : "Wait for"
+            ? "Wait for"
             : args.finish
               ? "Accept"
               : "Read",
@@ -200,96 +238,41 @@ export function taskToolRenderers(tool: Tool): ToolRenderers {
             args.action ?? ""
           ] ?? "Control",
       }[tool];
-      const ids = Array.isArray(args.ids) ? args.ids : [];
-      const selection =
-        ids.length > 1 ? `${ids.length} tasks` : ids[0]?.slice(0, 8);
+      const ids = Array.isArray(args.ids)
+        ? args.ids.filter((id) => typeof id === "string")
+        : [];
+      const selection = ids.map(taskLabel).join(", ");
       const name = {
         sub_task: args.description || args.prompt,
-        sub_message: args.id?.slice(0, 8),
+        sub_message:
+          typeof args.id === "string" ? taskLabel(args.id) : undefined,
         sub_result: args.report || selection,
         sub_control: selection || (args.all === true ? "all tasks" : undefined),
       }[tool];
       const head = `${action} · ${oneLine(name || "…", 80)}`;
+      if (!context.expanded)
+        return rows([{ text: head, style: "title" }], theme, context.outputPad);
+      const targets = ids.map((id) => `${taskLabel(id)} · ${id}`).join("\n");
       const body = {
         sub_task: args.prompt,
         sub_message: args.message,
-        sub_result: args.report
-          ? `Byte offset: ${args.offset ?? 0}`
-          : ids.join("\n"),
-        sub_control: ids.join("\n"),
+        sub_result: args.report ? `Byte offset: ${args.offset ?? 0}` : targets,
+        sub_control: targets,
       }[tool];
-      return context.expanded && body
-        ? wrapped(`${head}\n\n${body}`, context.outputPad)
-        : rows(
-            () => [{ text: head, style: "title" }],
-            theme,
-            context.outputPad,
-          );
+      return wrapped(body ? `${head}\n\n${body}` : head, context.outputPad);
     },
     renderResult(result, { expanded }, theme, context) {
-      const text = result.content
-        .flatMap((part) => (part.type === "text" ? [part.text] : []))
-        .join("\n");
-      const group = taskGroup(result.details);
-      const { tasks, report } = group;
-      if (!context.isError && tasks.length && (!expanded || report))
-        return renderTaskGroup(group, expanded, theme, context.outputPad);
-      if (context.isError || !tasks.length)
-        return expanded
-          ? wrapped(text, context.outputPad)
-          : rows(
-              () => [
-                context.isError
-                  ? { text: oneLine(text), style: "error" }
-                  : report
-                    ? { text: reportLink(report), style: "title" }
-                    : { text: "No tasks", style: "muted" },
-              ],
-              theme,
-              context.outputPad,
-            );
-      // The reply itself is stored once, in the content the model read.
-      let reports: { id?: string; response?: string; error?: string }[] = [];
-      try {
-        reports = [JSON.parse(text)].flat();
-      } catch {
-        /* Details alone still describe the tasks. */
-      }
-      return wrapped(
-        tasks
-          .map((task) => {
-            const report = reports.find((item) => item?.id === task.id);
-            return [
-              `${labels[task.status] ?? "Task"} · ${details(task)}`,
-              ...(report?.error ? [`Error:\n${report.error}`] : []),
-              ...(mayHaveReply(task.status) && report?.response
-                ? [
-                    `${report.error ? "Last response" : "Response"}:\n${report.response}`,
-                  ]
-                : []),
-            ].join("\n\n");
-          })
-          .join("\n\n"),
-        context.outputPad,
+      return renderDelivery(
+        result.content,
+        result.details,
+        { expanded, outputPad: context.outputPad },
+        theme,
+        context.isError,
       );
     },
   };
 }
 
 /** Replies and failures that reached the parent on their own. */
-export const renderReplies: MessageRenderer = (message, options, theme) => {
-  const group = taskGroup(message.details);
-  const { tasks, report } = group;
-  if (tasks.length && (!options.expanded || report))
-    return renderTaskGroup(group, options.expanded, theme, options.outputPad);
-  const content =
-    typeof message.content === "string"
-      ? message.content
-      : message.content
-          .flatMap((part) => (part.type === "text" ? [part.text] : []))
-          .join("\n");
-  return wrapped(
-    [content, ...tasks.map(details)].join("\n\n"),
-    options.outputPad,
-  );
-};
+export const renderReplies: MessageRenderer = (message, options, theme) =>
+  renderDelivery(message.content, message.details, options, theme);

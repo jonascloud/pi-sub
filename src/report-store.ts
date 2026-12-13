@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { idSequence } from "./ids.ts";
 import {
   closeSync,
   mkdtempSync,
@@ -23,6 +23,7 @@ type Buffered = { bytes: number; buffer: Buffer; pending: boolean };
 type Entry = Buffered | { bytes: number; file: string; displaced?: true };
 
 export class ReportStore {
+  private readonly nextId = idSequence("r");
   private readonly entries = new Map<string, Entry>();
   // Displaced reports outlive their FIFO slot only through the first handoff.
   private readonly released = new Map<string, string>();
@@ -70,7 +71,7 @@ export class ReportStore {
     }
     const buffer = Buffer.from(text, "utf8");
     const bytes = buffer.length;
-    const id = `report-${randomUUID()}`;
+    const id = this.nextId();
     let excess = this.memoryBytes + bytes - REPORT_CACHE_BYTES;
     const victims: [string, Buffered][] = [];
     if (bytes <= REPORT_CACHE_BYTES && excess > 0) {

@@ -4,10 +4,10 @@ Status: Accepted
 
 ## Decision
 
-A subagent is an assignment with one native Pi session. Each execution is a fresh short-lived process. At most one execution owns that session at a time. Ready and paused tasks retain data, not workers or concurrency slots. Do not pool processes or reuse task sessions for unrelated work. Journals and reports are volatile working data owned by the active parent session, not an archive or automatic job recovery.
+A subagent is an assignment with one native Pi session. Each execution is a fresh short-lived process. At most one execution owns that session at a time. Paused tasks and tasks holding outcomes retain data, not workers or concurrency slots. Do not pool processes or reuse task sessions for unrelated work. Journals and reports are volatile working data owned by the active parent session, not an archive or automatic job recovery.
 
 ```text
-queued -- admission --> active -- reply or failure + process exit --> ready(reply | error)
+queued -- admission --> active -- process exit --------------------> outcome
    |                      |                                             |
    | pause                | pause + process exit                        +-- message --> queued
    v                      v                                             +-- accept or stop --> removed
@@ -15,7 +15,7 @@ queued -- admission --> active -- reply or failure + process exit --> ready(repl
    +-- explicit continue --> queued
 ```
 
-Reply/error/stopped are outcomes, not additional states. Retries and automatic compaction remain native execution. Pausing and closing describe an operation on the exact owned execution.
+The task owns either a queue position, the active execution, a pause or the current outcome. A settled outcome is a reply, blocking question or failure ([0003](0003-messages-not-child-ui.md)). Only the execution owns a process, draft and termination intent. Retries and automatic compaction remain native execution. Pausing and closing address the exact owned execution.
 
 A failure is the outcome of one execution, not the end of its task. A crash, a non-zero exit, a provider error or a missing response leaves the journal as an interruption does, so the task stays open: a message continues its session and resends input the journal does not prove. Admission failures are the same; nothing ran. A lost or corrupt journal can prevent continuation. A journal that never existed loses nothing, so a first start may repeat. Nothing retries on its own: the parent receives the failure like a reply and decides.
 
@@ -27,9 +27,9 @@ One consequence is kept: an aborted parent stays stopped. Replies and failures t
 
 The control tool takes an explicit selection of task IDs or `all: true`; an omitted target never means all. Resolve the whole selection before changing any task. Pausing requests native SIGTERM shutdown, escalates to SIGKILL on a bounded deadline and awaits exit. A paused task stays paused until it is continued or messaged. The global `/sub:pause` is the one command that stops everything: it pauses every task, aborts the parent and holds replies like an abort does.
 
-Replies and failures await an explicit parent decision, not an idle process. Delivery is independent of that decision: handing the reply to Pi in a tool result, a boundary entry or an idle message folds its widget row without removing the task. Queueing a follow-up supersedes the previous reply immediately, even when no execution slot is free. A new execution produces a fresh report ID ([0007](0007-bounded-report-cache.md)). Accepting or stopping removes the live task; cached reports survive until eviction or runtime teardown. There are no idempotent task receipts.
+Retaining an outcome requires no acknowledgement or cleanup call. Delivery is independent of acceptance: handing the reply to Pi in a tool result, a boundary entry or an idle message folds its widget row without removing the task. Queueing a follow-up supersedes the previous reply immediately, even when no execution slot is free. A new execution produces a fresh report ID ([0007](0007-bounded-report-cache.md)). Acceptance requires prior delivery of every selected current outcome. Stopping may also interrupt active work. Both remove the live tasks; cached reports survive until eviction or runtime teardown. There are no idempotent task receipts.
 
-After every execution, read final saved native entries, including late shutdown usage. Replace the task's cumulative usage snapshot; never add successive snapshots of the same journal. If final usage cannot be read, retain the confirmed pre-execution snapshot. Charge the growth of each confirmed snapshot once, independent of acceptance: delivered replies need no acceptance, so tying usage to task removal would leave most work uncharged. Pi exposes parent usage only through tool results, so charged usage waits for the next subagent tool result. Metrics and pending delivery outlive task removal. Shutdown, reload and session replacement terminate owned executions without model-managed collection, then dispose of the report cache and the temporary workspace. Reopening parent history does not restore tasks or artifacts. Already-delivered text remains ordinary conversation history, and project changes are untouched. Hard crashes may leave temporary files; no background collector is introduced.
+After every execution, read final saved native entries, including late shutdown usage. Replace the task's cumulative usage snapshot; never add successive snapshots of the same journal. If final usage cannot be read, retain the confirmed pre-execution snapshot. Charge the growth of each confirmed snapshot once, independent of acceptance: delivered replies need no acceptance, so tying usage to task removal would leave most work uncharged. Pi exposes parent usage only through tool results, so charged usage waits for the next subagent tool result. Confirmed usage outlives task removal. Shutdown, reload and session replacement terminate owned executions without model-managed collection, then dispose of the report cache and the temporary workspace. Reopening parent history does not restore tasks or artifacts. Already-delivered text remains ordinary conversation history, and project changes are untouched. Hard crashes may leave temporary files; no background collector is introduced.
 
 ## Native boundaries
 

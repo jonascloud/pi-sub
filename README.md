@@ -2,7 +2,7 @@
 
 A small coordinator for native [Pi](https://pi.dev) subagents. Pi owns conversation history, tools, compaction and retries; pi-sub owns subagent model selection, task and process lifetime, and compact presentation.
 
-A **task** owns a native Pi session. Each **execution** is a fresh `pi --mode json --print` process on that session. A reply may be a question, and an execution may fail: a follow-up continues the session either way, and explicit acceptance removes the task. Ready and paused tasks hold no process.
+A **task** owns a native Pi session. Each **execution** is a fresh `pi --mode json --print` process on that session. A reply may be a question, and an execution may fail: a follow-up continues the session either way, and explicit acceptance removes the task. Only active tasks hold a process.
 
 ## Install
 
@@ -27,22 +27,39 @@ Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model
 
 ## Parent tools
 
-| Tool          | Contract                                                                                                                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sub_task`    | Start bounded work with a `prompt` and optional `description`. Returns an ID immediately.                                                               |
-| `sub_message` | Send `{ id, message }`. Updates queued input or stops active execution, waits for closure, then continues the same session with the correction. Also answers ready, failed or paused tasks. |
-| `sub_result`  | Inspect `{ ids, wait?, timeout?, finish? }` in input order, or page `{ report, offset?, limit? }`. `finish` accepts the selected tasks as a group.                                                              |
-| `sub_control` | Pause, continue or stop `ids: [a, b]`. Use `all: true` instead to act on all applicable tasks. Stop removes tasks without undoing their work.                                                         |
+| Tool | Purpose |
+| --- | --- |
+| `sub_task` | Start work with `prompt` and an optional `description`. Returns the task ID and state immediately. |
+| `sub_message` | Send `{ id, message }` to the same session. A correction replaces active work after its process closes. |
+| `sub_result` | Inspect, wait, finish or read a report. |
+| `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop removes tasks without undoing their work. |
 
-Start with `sub_task` and carry on with independent work. The reply arrives automatically. If the next step depends on several replies, join just those tasks: `sub_result({ ids: [a, b], wait: true })`. For a single task, pass `[a]`. Use distinct IDs. With or without waiting, task results are a list in input order, including for one task. Add `finish: true` only if every selected task can be closed even on failure; acceptance removes all or none.
+Start tasks and carry on with independent work. Replies arrive automatically at a safe turn boundary or wake an idle parent. If the next decision depends on outstanding work, wait for just those tasks:
 
-Use `sub_message` for a correction or follow-up in the same session. An unsent follow-up has no answer yet. If the previous execution fails while winding down, the task tells you that the follow-up was not sent. Its report ID points to the previous execution’s error and any partial answer, not an answer to the follow-up.
+```js
+sub_result({ ids: [a, b], wait: true })
+// { states: ["question", "active"],
+//   updates: [{ id: a, response: "NEEDS_INPUT: Which API version?" }] }
 
-A wait observes until every selected task is ready or failed, even if some start out queued. A single timeout covers the group (default: 30 seconds). A timeout, any selected task pausing, or user steering returns the current states without stopping work. With `finish: true`, an incomplete group stays open; requesting immediate acceptance of an incomplete group is an error. An unknown or removed ID is an error, not a missing result to skip. Reading a reply does not accept it, and a delivered reply needs no acknowledgement: the task stays open for follow-up until accepted or stopped. Accepted and stopped tasks cannot resume; cached reports survive task removal until eviction or runtime teardown. If acceptance is the first delivery, it includes the result. Otherwise it confirms only the task ID, accepted status and available report ID. `/sub:stop` also names any final report IDs without repeating replies. There are no idempotent task receipts.
+sub_message({ id: a, message: "Use v2." })
+sub_result({ ids: [a, b], wait: true })
+```
 
-Replies and failures arrive on their own. At the next safe turn boundary, or once when the parent is idle, pi-sub batches unannounced ones into one message; a complete tool return already counts as delivery. Each completed execution has an immutable report ID. Serialized reports up to 2 KiB are inline; larger ones include a reference, a response preview of at most 512 bytes and an error preview of at most 240 bytes. A result or batch is at most 8 KiB; an oversized batch is cached as a report with a summary and reference.
+**Wait** returns one state per ID in order and only new outcomes in `updates`. A group normally waits until every child replies or fails. A new failure or blocking question from a selected child returns the group early. Children signal a blocking question by starting their final reply with `NEEDS_INPUT:`. A delivered question remains a `question` until superseded, but does not interrupt another wait. A pause, user steering or the shared `timeout` (default 30 seconds) also releases the wait without stopping work.
 
-Page a report with `sub_result({ report: "<report-id>", offset: 0, limit: 4096 })`. This returns plain text and the next offset without executing a child. Offsets are zero-based UTF-8 byte boundaries; limits are bytes, default 4096, minimum 4 and maximum 4096. The parent runtime has one 16 MiB FIFO cache of UTF-8 report payloads; reads do not refresh it. If FIFO eviction reaches a task’s current report before its first handoff, the cache keeps a temporary disk copy. After handoff or replacement by a follow-up, later writes may evict it. An expired reference returns “Report no longer available”. A single report over 16 MiB spills to a private temporary file until runtime teardown. A batch also spills if caching it would evict a report it references; later FIFO eviction is unchanged. The budget excludes JS heap, native history, pending input and journals. Session switch, fork, reload or shutdown tears down the runtime; preserve relevant findings before leaving.
+**Inspect** with `sub_result({ ids: [a, b] })` to see current snapshots, including previously delivered replies. A tool return counts as delivery, just like an automatic message. Neither closes the conversation. Use distinct IDs, including for a single task (`[a]`). Unknown or removed IDs are errors.
+
+**Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must already have been delivered. A successful finish confirms IDs and acceptance without repeating the replies.
+
+A message can also redirect queued work or continue a paused or failed task. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
+
+### Reports
+
+Complete small replies arrive inline. Waits and automatic messages include report references for failures and replies over 2 KiB. Larger replies carry previews of at most 512 bytes of response and 240 bytes of error. A handoff is at most 8 KiB. An oversized handoff includes a summary and a reference to the original batch, with up to eight new questions and failures previewed, questions first. Check `attentionCount` for additional decisions. The stored wait result keeps the original `states` and `updates`.
+
+Page with `sub_result({ report: id, offset: 0, limit: 4096 })`. Offsets are zero-based UTF-8 byte boundaries. Pages contain plain text and the next offset. Limits are 4–4096 bytes (default 4096).
+
+Reports survive task removal, not cache eviction or runtime teardown. The parent keeps 16 MiB of UTF-8 payloads in FIFO order. Reads do not refresh entries. Temporary files protect pending deliveries and hold oversized reports. An expired reference returns “Report no longer available”. Preserve material findings before eviction, session change or reload. See [report lifetime](docs/decisions/0007-bounded-report-cache.md).
 
 ## Pause and continue
 
@@ -64,7 +81,7 @@ Queued, paused and ready tasks hold no process. Shutdown, reload and session rep
 
 ## Views and usage
 
-Grouped results show state counts, task names and reply or error previews, whether requested or delivered automatically. Expand a result for requests, full delivered text, IDs, execution and usage. The widget above the editor shows outstanding work: active and paused tasks, and replies or failures the parent has not seen. Delivered ones fold into a count; the summary shows native `↑input ↓output` tokens of all subagents.
+The UI labels tasks by creation number (e.g. `#2`). Use the full ID from the expanded view for commands. Grouped results show state counts, task names and reply or error previews. Expand a result for requests, full delivered text, IDs, execution and usage. The widget above the editor shows outstanding work: active and paused tasks, and replies or failures the parent has not seen. Delivered ones fold into a count; the summary shows native `↑input ↓output` tokens of all subagents.
 
 Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of acceptance. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
 

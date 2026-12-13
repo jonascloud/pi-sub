@@ -9,7 +9,7 @@ import {
   type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { Coordinator, isSettled, type TaskView } from "./src/coordinator.ts";
+import { Coordinator, type TaskView } from "./src/coordinator.ts";
 import { configureSettings, resolveSettings } from "./src/settings.ts";
 import {
   errorResult,
@@ -17,7 +17,7 @@ import {
   replyBatch,
   sanitize,
   stoppedNotice,
-  toolResult,
+  prepareToolResult,
 } from "./src/reports.ts";
 import { REPORT_READ_BYTES } from "./src/report-store.ts";
 import { renderReplies, taskToolRenderers } from "./src/views.ts";
@@ -30,7 +30,7 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 
 /** One stable instruction section; replies carry observations, not a manual. */
 const guidance = `Delegate bounded work that can proceed independently and is worth the cost of briefing and integration. Give the goal, scope, constraints, success criteria and decisive context. Prefer paths to copied content. Children share files and native instructions, not your conversation or UI. Give overlapping edits to one writer.
-While children run, do useful work that does not depend on their results. When your next decision needs outstanding replies, wait once on those task IDs. Replies arrive automatically and may be questions; combine wait and finish only when no follow-up will be needed, even on failure. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
+While children run, do useful work that does not depend on their results. When your next decision needs outstanding replies, wait on those task IDs. Replies arrive automatically. Address new failures or blocking questions before waiting again. Finish is optional and separate; use it only to give up further contact. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
 Interrupting you leaves children running. Do not resume children the user paused without their direction. Use reports internally; surface only material results, blockers or user decisions. No acknowledgement is needed.`;
 
 const reason = (error: unknown) =>
@@ -78,12 +78,10 @@ export default function piSub(pi: ExtensionAPI): void {
    * Handing it to Pi is delivery: nothing is announced twice.
    */
   const deliver = (hand: (batch: ReturnType<typeof replyBatch>) => void) => {
-    const tasks = coordinator
-      .list()
-      .filter((task) => isSettled(task.status) && !task.delivered);
+    const tasks = coordinator.inbox();
     if (!tasks.length) return;
     hand(replyBatch(tasks, coordinator.reports));
-    for (const task of tasks) coordinator.markDelivered(task);
+    coordinator.markDelivered(tasks);
   };
   /** An idle parent is woken once per event-loop turn, however many replies arrived in it. */
   const scheduleReplies = () => {
@@ -105,9 +103,13 @@ export default function piSub(pi: ExtensionAPI): void {
     const usage = coordinator.drainUsage();
     return usage ? { ...result, usage } : result;
   };
-  const respond = (value: TaskView | TaskView[]) => {
-    const result = toolResult(value, coordinator.reports);
-    for (const task of [value].flat()) coordinator.markDelivered(task);
+  const respond = (value: TaskView | TaskView[], mode?: "wait") => {
+    const { result, handoff } = prepareToolResult(
+      value,
+      coordinator.reports,
+      mode,
+    );
+    coordinator.markDelivered(handoff);
     return charged(result);
   };
   const failed = (error: unknown) =>
@@ -260,7 +262,7 @@ export default function piSub(pi: ExtensionAPI): void {
         pi.sendMessage(stoppedNotice(stopped, coordinator.reports), {
           triggerTurn: false,
         });
-        for (const task of stopped) coordinator.markDelivered(task);
+        coordinator.markDelivered(stopped);
       } catch (error) {
         notify(reason(error), "error");
       }
@@ -293,8 +295,8 @@ export default function piSub(pi: ExtensionAPI): void {
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
           const { execution, maxWorkers } = resolveSettings(ctx);
-          coordinator.setMaxWorkers(maxWorkers);
           const id = coordinator.start({
+            maxWorkers,
             prompt: args.prompt,
             description: args.description || args.prompt.slice(0, 80),
             worker: {
@@ -344,7 +346,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Read selected tasks in ID order, or page a report. wait returns when all have replied or failed, or early on pause, timeout or user steering. finish closes the whole group or none.",
+        "Inspect tasks, or page a report. wait returns states in ID order and only new updates; it joins the group or returns early on a new question, failure, pause, timeout or steering. Separately, finish closes the whole group only after delivery.",
       parameters: Type.Object(
         {
           ids: Type.Optional(taskIds),
@@ -397,22 +399,17 @@ export default function piSub(pi: ExtensionAPI): void {
             throw new Error(
               "Provide task IDs in ids, or a report ID with optional offset and limit.",
             );
-          if (!args.wait)
+          if (args.finish && (args.wait || args.timeout !== undefined))
+            throw new Error("Finish separately, without wait or timeout.");
+          if (args.finish) return respond(coordinator.acceptMany(args.ids));
+          if (args.wait)
             return respond(
-              args.finish
-                ? coordinator.acceptMany(args.ids)
-                : coordinator.getMany(args.ids),
+              await observe(args.ids, signal, (args.timeout ?? 30) * 1000),
+              "wait",
             );
-          const tasks = await observe(
-            args.ids,
-            signal,
-            (args.timeout ?? 30) * 1000,
-          );
-          return respond(
-            args.finish && tasks.every((task) => isSettled(task.status))
-              ? coordinator.acceptMany(args.ids)
-              : tasks,
-          );
+          if (args.timeout !== undefined)
+            throw new Error("Timeout requires wait.");
+          return respond(coordinator.getMany(args.ids));
         } catch (error) {
           return failed(error);
         }
