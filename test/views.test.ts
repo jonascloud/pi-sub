@@ -117,6 +117,8 @@ test.for([false, true])(
         .join("\n");
       if (oversized) {
         expect(expanded).toContain("New questions and failures: 2");
+        expect(expanded).toContain("New answers: 1");
+        expect(expanded).toContain(`Subagent ${first}\nA real reply`);
         expect(expanded).toContain(`Subagent ${second}\nWhich scope?`);
       } else {
         expect(expanded).toContain("Subagent verify");

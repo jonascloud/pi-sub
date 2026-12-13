@@ -60,7 +60,9 @@ If a saved answer wins the race with a correction, the answer stands and the cor
 
 ### Reports
 
-Complete small replies arrive inline. Waits and automatic messages include report references for failures and replies over 2 KiB. Larger replies carry previews of at most 512 bytes of response and 240 bytes of error. A handoff is at most 8 KiB. An oversized handoff includes a summary and a reference to the original batch, with up to eight new questions and failures previewed, questions first. Check `attentionCount` for additional decisions. The stored wait result keeps the original `states` and `updates`.
+Small replies arrive inline. A report over 2 KiB carries at most 512 bytes of response and 240 bytes of error in the handoff. Failures and shortened answers link directly to their individual reports.
+
+If the whole handoff exceeds 8 KiB, the parent gets a summary and previews of new outcomes: blocking questions and failures in `attention`, then successful findings in `answers`. The budget goes to covering more tasks before expanding any one preview. Compare `attentionCount` and `answerCount` with the respective array lengths to spot omitted outcomes. Read an individual report for more evidence on one task, or the batch report for the original handoff. A stored wait keeps its ordered `states` and new `updates`.
 
 Page with `sub_result({ report: id, offset: 0, limit: 4096 })`. Offsets are zero-based UTF-8 byte boundaries. Pages contain plain text and the next offset. Limits are 4–4096 bytes (default 4096).
 

@@ -5,6 +5,8 @@ import { ReportStore } from "../src/report-store.ts";
 import {
   captureReport,
   ENVELOPE_BYTES,
+  INLINE_BYTES,
+  PREVIEW_BYTES,
   excerpt,
   oneLine,
   readReport,
@@ -34,7 +36,7 @@ function complete(id: string) {
   }
 }
 
-test("one envelope budget bounds batches and metadata, including JSON escape expansion", () => {
+test("the model envelope includes JSON escape expansion and preserves the full batch", () => {
   const tasks = Array.from({ length: 60 }, (_, i) =>
     capture({
       id: `task-${i}`,
@@ -101,7 +103,8 @@ test("oversized handoffs lead with new questions, then failures, without reorder
       response: "NEEDS_INPUT: Which API?",
     });
     expect(attention[1].id).toBe("failure-0");
-    expect(attention.length).toBeLessThan(8); // JSON escapes expand each error.
+    expect(attention.length).toBeLessThan(attentionCount);
+    expect(attention[1].report.id).toBe(tasks[1].report.id);
     const all = complete(report.id);
     expect(all).toMatch(/failure-0.*Which API\?/s);
   }
@@ -110,21 +113,24 @@ test("oversized handoffs lead with new questions, then failures, without reorder
 });
 
 test("paging preserves which question was new beyond the preview", () => {
-  const questions = Array.from({ length: 10 }, (_, i) =>
+  const questions = Array.from({ length: 60 }, (_, i) =>
     capture({
       id: String(i),
       status: "question",
       response: "NEEDS_INPUT: " + "x".repeat(950),
     }),
   );
-  for (const seen of [8, 9]) {
+  for (const seen of [58, 59]) {
     const tasks = questions.map((q, i) => ({ ...q, delivered: i === seen }));
     const { result: wait } = prepareToolResult(tasks, store, "wait");
     const { attentionCount, attention, report } = JSON.parse(
       wait.content[0]!.text,
     );
-    expect(attentionCount).toBe(9);
-    expect(attention).toHaveLength(8);
+    expect(attentionCount).toBe(questions.length - 1);
+    expect(attention.length).toBeLessThan(seen);
+    expect(attention.map((item: TaskView) => item.id)).toEqual(
+      questions.slice(0, attention.length).map((t) => t.id),
+    );
     const { states, updates } = JSON.parse(complete(report.id));
     expect(states).toEqual(tasks.map((t) => t.status));
     expect(updates.map((u: { id: string }) => u.id)).toEqual(
@@ -136,6 +142,70 @@ test("paging preserves which question was new beyond the preview", () => {
       rows.filter((r: TaskView) => r.delivered).map((r: TaskView) => r.id),
     ).toEqual([String(seen)]);
   }
+});
+
+test("a spilled group of inline replies exposes each finding and its individual report", () => {
+  const tasks = Array.from({ length: 6 }, (_, i) =>
+    capture({
+      id: "result-" + i,
+      response: `Finding ${i}: ` + "✓".repeat(490) + ` end ${i}`,
+    }),
+  );
+  expect(tasks.every((t) => t.report.bytes <= INLINE_BYTES)).toBe(true);
+  for (const text of [
+    prepareToolResult(tasks, store, "wait").result.content[0].text,
+    prepareToolResult(tasks, store).result.content[0].text,
+    replyBatch(tasks, store).content,
+  ]) {
+    const { answers, answerCount, report } = JSON.parse(text);
+    expect(answerCount).toBe(tasks.length);
+    expect(answers.map((a: TaskView) => a.id)).toEqual(tasks.map((t) => t.id));
+    expect(complete(report.id)).toContain("end 5");
+    for (const [i, t] of tasks.entries()) {
+      const a = answers[i];
+      expect(a.response).toBe(excerpt(t.response, PREVIEW_BYTES));
+      expect(a.report.id).toBe(t.report.id);
+      expect(JSON.parse(complete(a.report.id)).response).toBe(t.response);
+    }
+  }
+});
+
+test("questions and failures lead, then breadth takes precedence over detail", () => {
+  const tasks = [
+    capture({ id: "old", delivered: true, response: "Do not repeat" }),
+    capture({ id: "short", response: "Done." }),
+    ...Array.from({ length: 24 }, (_, i) =>
+      capture({ id: "r" + i, response: `Finding ${i} ` + "x".repeat(900) }),
+    ),
+    capture({
+      id: "failure",
+      status: "failed",
+      error: "Failure reason",
+      unsent: 1,
+    }),
+    capture({
+      id: "question",
+      status: "question",
+      response: "NEEDS_INPUT: Which API?",
+    }),
+  ];
+  const { result } = prepareToolResult(tasks, store, "wait");
+  const text = result.content[0].text;
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
+  const payload = JSON.parse(text);
+  expect(payload.attention).toMatchObject([
+    { id: "question" },
+    { id: "failure", unsent: 1 },
+  ]);
+  expect(payload.answerCount).toBe(25);
+  expect(payload.answers).toHaveLength(25);
+  expect(payload.answers[0]).toEqual({ id: "short", response: "Done." });
+  expect(payload.answers[1].response.length).toBeGreaterThan(
+    payload.answers.at(-1).response.length,
+  );
+  expect(payload.answers.at(-1).response).toMatch(/^Finding 23 .*…$/);
+  expect(result.details.tasks).toHaveLength(8);
+  expect(text).not.toContain("Do not repeat");
 });
 
 test("small payloads keep all results on the wire but only eight prioritized diagnostics", () => {

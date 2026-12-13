@@ -9,7 +9,8 @@ import { ReportStore, type ReportRef } from "./report-store.ts";
 export const INLINE_BYTES = 2 * 1024;
 export const PREVIEW_BYTES = 512;
 export const ENVELOPE_BYTES = 8 * 1024;
-const MAX_PREVIEWS = 8;
+const MAX_DIAGNOSTICS = 8;
+const HEAD_BYTES = 128;
 
 /** A UTF-8 prefix including its omission marker, without splitting a character. */
 export function excerpt(text: string, maxBytes: number): string {
@@ -60,16 +61,19 @@ export function captureReport(task: Snapshot, store: ReportStore) {
   };
 }
 
-/** A small complete reply needs no lookup. Failures can carry separate evidence. */
-function update(task: TaskView) {
-  const { id, response, error, unsent, report } = task;
+/** Link to evidence for failures and any reply shortened at either boundary. */
+function update(task: TaskView, response = task.response, error = task.error) {
+  const { id, unsent, report } = task;
   return {
     id,
     response: response || (error === undefined ? "" : undefined),
     error,
     unsent: unsent || undefined,
     report:
-      report && (report.bytes > INLINE_BYTES || error !== undefined)
+      report &&
+      (report.bytes > INLINE_BYTES ||
+        error !== undefined ||
+        response !== task.response)
         ? { id: report.id, bytes: report.bytes }
         : undefined,
   };
@@ -148,58 +152,74 @@ function envelope(
   return { content: JSON.stringify({ summary, report }), report };
 }
 
-/** Prioritize fresh outcomes without reordering the payload or the handoff. */
+/** Stable priority for previews only. Never reorder the underlying handoff. */
 function previewRows(tasks: readonly TaskView[]) {
-  const buckets: TaskView[][] = [[], [], [], []];
-  let attentionCount = 0;
+  const questions: TaskView[] = [],
+    failures: TaskView[] = [],
+    answers: TaskView[] = [],
+    other: TaskView[] = [];
   for (const task of tasks) {
-    const urgent = interrupts(task);
-    if (urgent) attentionCount++;
-    const rank = urgent
-      ? task.status === "question"
-        ? 0
-        : 1
-      : isUpdate(task)
-        ? 2
-        : 3;
-    const bucket = buckets[rank]!;
-    if (bucket.length < MAX_PREVIEWS) bucket.push(task);
+    if (interrupts(task))
+      (task.status === "question" ? questions : failures).push(task);
+    else if (isUpdate(task)) answers.push(task);
+    else if (other.length < MAX_DIAGNOSTICS) other.push(task);
   }
-  return { shown: buckets.flat().slice(0, MAX_PREVIEWS), attentionCount };
+  const fresh = questions.concat(failures, answers);
+  const shown = fresh.slice(0, MAX_DIAGNOSTICS);
+  shown.push(...other.slice(0, MAX_DIAGNOSTICS - shown.length));
+  return { shown, fresh, attentionCount: questions.length + failures.length };
 }
+
+function preview(task: TaskView, depth: number) {
+  return task.error === undefined
+    ? update(task, excerpt(task.response, depth))
+    : update(task, "", excerpt(task.error, Math.min(240, depth)));
+}
+
+const wireBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 function batchPreview(
   summary: string,
   report: ReportRef,
-  shown: readonly TaskView[],
-  attentionCount: number,
+  { fresh, attentionCount }: ReturnType<typeof previewRows>,
   held: readonly string[],
 ) {
-  const attention = shown
-    .slice(0, attentionCount)
-    .map(({ id, response, error }) =>
-      error === undefined
-        ? { id, response: excerpt(response, PREVIEW_BYTES) }
-        : { id, error: excerpt(error, 240) },
-    );
-  // Escapes count against the serialized budget, not the raw preview size.
-  for (;;) {
-    const payload = {
-      summary,
-      report,
-      attentionCount: attentionCount || undefined,
-      attention: attention.length ? attention : undefined,
-    };
-    const content = JSON.stringify(payload);
-    if (Buffer.byteLength(content) <= ENVELOPE_BYTES || !attention.length) {
-      if (held.length) {
-        const withHolds = JSON.stringify({ ...payload, operatorPaused: held });
-        if (Buffer.byteLength(withHolds) <= ENVELOPE_BYTES) return withHolds;
-      }
-      return content;
-    }
-    attention.pop();
+  const answerCount = fresh.length - attentionCount;
+  const payload = (rows: ReturnType<typeof preview>[]) => ({
+    summary,
+    report,
+    attentionCount: attentionCount || undefined,
+    attention: attentionCount ? rows.slice(0, attentionCount) : undefined,
+    answerCount: answerCount || undefined,
+    answers: answerCount ? rows.slice(attentionCount) : undefined,
+  });
+
+  // Give each finding a head before spending the rest on detail. Charge
+  // serialized bytes (including JSON escapes), not source characters.
+  let left = ENVELOPE_BYTES - wireBytes(payload([]));
+  const options = [];
+  for (const task of fresh) {
+    const head = preview(task, HEAD_BYTES);
+    const full = preview(task, PREVIEW_BYTES);
+    const headBytes = wireBytes(head);
+    const fullBytes = wireBytes(full);
+    // A short complete reply can cost less than a prefix plus a report ID.
+    const min = Math.min(headBytes, fullBytes);
+    if (min + 1 > left) break;
+    left -= min + 1; // reserve a separator
+    options.push({ head, full, extra: fullBytes - min });
   }
+
+  // Adding a field to the existing object needs a comma instead of two braces.
+  const holdBytes = held.length ? wireBytes({ operatorPaused: held }) - 1 : 0;
+  const operatorPaused = holdBytes && holdBytes <= left ? held : undefined;
+  if (operatorPaused) left -= holdBytes;
+  const rows = options.map(({ head, full, extra }) => {
+    if (extra > left) return head;
+    left -= extra;
+    return full;
+  });
+  return JSON.stringify({ ...payload(rows), operatorPaused });
 }
 
 function taskHandoff(
@@ -222,11 +242,10 @@ function taskHandoff(
       .filter(Boolean)
       .join("; ") + ".";
   const { content, report } = envelope(text, store, summary, tasks);
-  const { shown, attentionCount } = previewRows(tasks);
+  const previews = previewRows(tasks);
+  const { shown } = previews;
   return {
-    content: report
-      ? batchPreview(summary, report, shown, attentionCount, held)
-      : content,
+    content: report ? batchPreview(summary, report, previews, held) : content,
     details: {
       tasks: shown.map(taskDetails),
       ...(report ? { report } : {}),
@@ -259,7 +278,7 @@ export function prepareToolResult(
     mode === "wait"
       ? {
           states: shown.map((t) => t.status),
-          updates: shown.filter(isUpdate).map(update),
+          updates: shown.filter(isUpdate).map((task) => update(task)),
           operatorPaused: held.length ? held : undefined,
         }
       : Array.isArray(value)
@@ -324,6 +343,8 @@ const overview = Type.Object(
     operatorPaused: holds,
     attentionCount: Type.Optional(Type.Number()),
     attention: Type.Optional(rows),
+    answerCount: Type.Optional(Type.Number()),
+    answers: Type.Optional(rows),
   },
   closed,
 );
@@ -357,6 +378,8 @@ export function deliveryText(text: string): string {
           value.attentionCount &&
             `New questions and failures: ${value.attentionCount}`,
           ...(value.attention ?? []).map(replyText),
+          value.answerCount && `New answers: ${value.answerCount}`,
+          ...(value.answers ?? []).map(replyText),
           reportLink(value.report),
         ];
   return lines.filter(Boolean).join("\n\n");

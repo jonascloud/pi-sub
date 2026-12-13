@@ -416,7 +416,9 @@ it("keeps every report readable through its first handoff, even after FIFO displ
     c.markDelivered(handoff);
     c.beginTurn();
     c.acceptMany(ids);
-    const batch = JSON.parse(result.content[0]!.text).report;
+    const { report: batch, answers } = JSON.parse(result.content[0]!.text);
+    expect(answers[0].report.id).toBe(tasks[0]!.report!.id);
+    expect(store.read(answers[0].report.id).text).toContain("x".repeat(2500));
     expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
     expect(store.read(batch.id).text).toContain(tasks[0]!.report!.id);
     for (const [i, task] of tasks.entries())
