@@ -255,11 +255,13 @@ describe("pausing and redirecting", () => {
     async (inputPersisted) => {
       const { c, workers, start } = setup();
       const id = start("brief");
+      const capture = vi.spyOn(c.reports, "put");
       const sending = c.message(id, "correction");
       expect(workers[0]!.stop).toHaveBeenCalledOnce();
       expect(workers).toHaveLength(1); // Never two processes on one session.
       workers[0]!.close({ interrupted: true, inputPersisted });
       await sending;
+      expect(capture).not.toHaveBeenCalled();
       expect(c.get(id).status).toBe("active");
       expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith(
         inputPersisted ? "correction" : "brief\n\ncorrection",
@@ -397,14 +399,18 @@ describe("synchronous races", () => {
   });
 });
 
-it("keeps every report readable through its first handoff, even after FIFO displacement or task removal", async () => {
+it("keeps first-delivery evidence through the next decision despite concurrent writes and removal", async () => {
   const count = 20;
   const { c, workers, start } = setup(count);
   try {
     const ids = Array.from({ length: count }, () => start());
     for (const [i, worker] of workers.entries())
-      worker.close({ text: "x".repeat(2500) + i });
-    const tasks = await c.wait(ids);
+      worker.close({
+        text: "x".repeat(i === 0 ? 1500 : 2500) + i,
+        error: i === 1 ? "failed" : undefined,
+      });
+    await tick(); // The failure alone would release a join before all workers settled.
+    const tasks = c.getMany(ids);
     const store = c.reports;
     store.put(
       "f".repeat(
@@ -414,22 +420,31 @@ it("keeps every report readable through its first handoff, even after FIFO displ
     store.put("z"); // FIFO displaces the oldest report before anything has been delivered.
     const { result, handoff } = prepareToolResult(tasks, store, "wait");
     c.markDelivered(handoff);
+    store.put("another worker finished");
     c.beginTurn();
+    store.put("y".repeat(4000));
     c.acceptMany(ids);
-    const { report: batch, answers } = JSON.parse(result.content[0]!.text);
+    const {
+      report: batch,
+      answers,
+      attention,
+    } = JSON.parse(result.content[0]!.text);
+    expect(attention[0].report.id).toBe(tasks[1]!.report!.id);
     expect(answers[0].report.id).toBe(tasks[0]!.report!.id);
-    expect(store.read(answers[0].report.id).text).toContain("x".repeat(2500));
+    expect(store.read(answers[0].report.id).text).toContain("x".repeat(1500));
     expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
-    expect(store.read(batch.id).text).toContain(tasks[0]!.report!.id);
+    expect(store.read(batch.id).text).toContain(tasks[1]!.report!.id);
     for (const [i, task] of tasks.entries())
       expect(JSON.parse(store.read(task.report!.id).text).response).toBe(
-        "x".repeat(2500) + i,
+        "x".repeat(i === 0 ? 1500 : 2500) + i,
       );
 
+    c.markDelivered(handoff); // Re-observing cannot extend the decision window.
+    c.beginTurn();
+    expect(store.read(batch.id, 4096).text).not.toBe(""); // Paging alone does not evict.
     store.put("z");
-    expect(() => store.read(tasks[0]!.report!.id)).toThrow(
-      /no longer available/,
-    );
+    for (const id of [batch.id, answers[0].report.id, attention[0].report.id])
+      expect(() => store.read(id)).toThrow(/no longer available/);
   } finally {
     await c.dispose();
   }

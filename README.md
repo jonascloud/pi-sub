@@ -1,8 +1,10 @@
 # pi-sub
 
-A small coordinator for native [Pi](https://pi.dev) subagents. Pi owns conversation history, tools, compaction and retries; pi-sub owns subagent model selection, task and process lifetime, and compact presentation.
+Delegate an investigation without bringing its entire working context into your [Pi](https://pi.dev) conversation. The parent keeps the goals, decisions and synthesis. Each child has its own native Pi session and can answer follow-up questions about the same work.
 
-A **task** owns a native Pi session. Each **execution** is a fresh `pi --mode json --print` process on that session. A reply, a question or a failure ends the execution, not the conversation. Follow up by task ID without starting over. Only active tasks hold a process.
+For example, ask two children to investigate separate rollout histories. The parent needs the live versions and the evidence for a common rollback, not both logs. If a later question concerns an earlier release, ask the same children. They can use their histories and check what has changed.
+
+A **task** owns the session. Each **execution** runs a fresh `pi --mode json --print` process. A reply, question or failure ends the execution, not the conversation. Idle tasks occupy no worker slot. Pi owns history, compaction, tools and retries; a follow-up is not a guarantee of exact recall or a cache hit.
 
 ## Install
 
@@ -21,6 +23,8 @@ Open `/sub:settings` to configure delegation for your Pi profile:
 - **Model** — choose the model and thinking level for new tasks. Existing tasks, including queued tasks and follow-ups, keep their original choice. The picker is independent of the parent model and its cycling scope; delegation requires an explicit, available model.
 - **Max. parallel tasks** — the number of child executions one parent session may run at once (default: 4). Raising it admits waiting work immediately in the current session. Lowering it lets running work finish; no new execution starts until a slot is free.
 
+For a second context with the same model, select the parent's model and thinking level. A different model can be cheaper. Delegation can reduce the parent's context while increasing total tokens, cost and elapsed time. The parent sees the configured choice for new tasks, not a quality guarantee.
+
 If the session limit differs from the profile limit, `/sub:settings` shows both. Opening or cancelling settings does not apply the profile limit; a session picks up changes saved elsewhere on its next successful `sub_task` call.
 
 Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model and limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration.
@@ -34,7 +38,7 @@ Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model
 | `sub_result` | Inspect, wait, finish or read a report. |
 | `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop discards tasks without undoing their work. New outcomes that beat a stop remain available. |
 
-Delegate a result you can specify and verify more cheaply than producing it yourself, or one that shortens the critical path. Keep framing and integration with the parent. Group related investigation in one child; use multiple children for independently useful results, not just because slots are free. Give overlapping edits to a single writer.
+Delegate a coherent question when the findings matter more than the investigation history. Share paths, relevant decisions, constraints and what a good answer must establish. Use separate children for independent results and one writer per area. Check conflicts and consequential assumptions rather than repeating the investigation.
 
 Start tasks and carry on with independent work. Replies arrive automatically at a safe turn boundary or wake an idle parent. If the next decision depends on outstanding work, wait for just those tasks:
 
@@ -54,19 +58,19 @@ sub_result({ ids: [a, b], wait: true })
 
 **Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must have been delivered before this model turn. A successful finish confirms IDs and acceptance without repeating the replies.
 
-**Follow up** with a message. The parent can redirect queued or active work and resume work it paused. If a reply or failure arrives after the parent planned the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
+**Follow up** with `sub_message({ id, message })` for new reasoning or changes. Reuse the task that knows the area; include any decisions or changes it has not seen. The parent can redirect queued or active work and resume work it paused. If a reply or failure arrives after the parent planned the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
 
 If a saved answer wins the race with a correction, the answer stands and the correction is rejected. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
 
 ### Reports
 
-Small replies arrive inline. A report over 2 KiB carries at most 512 bytes of response and 240 bytes of error in the handoff. Failures and shortened answers link directly to their individual reports.
+Use the task ID to revisit an answer without starting an execution. Each task retains up to 2 KiB of its current answer independently of report eviction. Longer replies initially carry a 512-byte preview. Failures include up to 240 bytes of error. Failures and shortened answers link to the original execution report when available.
 
-If the whole handoff exceeds 8 KiB, the parent gets a summary and previews of new outcomes: blocking questions and failures in `attention`, then successful findings in `answers`. The budget goes to covering more tasks before expanding any one preview. Compare `attentionCount` and `answerCount` with the respective array lengths to spot omitted outcomes. Read an individual report for more evidence on one task, or the batch report for the original handoff. A stored wait keeps its ordered `states` and new `updates`.
+An oversized handoff (over 8 KiB) includes a summary and a report for the original batch. Look for new questions and failures in `attention`, then findings in `answers`. An explicit inspection can also show `previous` results; a wait never repeats them. Compare each array with its count (`attentionCount`, `answerCount`, `previousCount`) for omissions. A stored wait preserves the ordered `states` and new `updates`.
 
 Page with `sub_result({ report: id, offset: 0, limit: 4096 })`. Offsets are zero-based UTF-8 byte boundaries. Pages contain plain text and the next offset. Limits are 4–4096 bytes (default 4096).
 
-Reports survive task removal, not cache eviction or runtime teardown. The parent keeps 16 MiB of UTF-8 payloads in FIFO order. Reads do not refresh entries. Temporary files protect pending deliveries and hold oversized reports. An expired reference returns “Report no longer available”. Preserve material findings before eviction, session change or reload. See [report lifetime](docs/decisions/0007-bounded-report-cache.md).
+Reports survive task removal, not cache eviction or runtime teardown. The parent keeps 16 MiB of UTF-8 payloads in FIFO order. Reads do not refresh entries. Temporary files protect fresh reports through the parent's next turn and hold oversized reports. An expired reference returns “Report no longer available”. Preserve material findings before eviction, session change or reload. See [report lifetime](docs/decisions/0007-bounded-report-cache.md).
 
 ## Pause and continue
 

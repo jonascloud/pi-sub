@@ -43,6 +43,7 @@ export interface TaskView {
   tokens: number;
   elapsedMs: number;
   response: string;
+  truncated?: true;
   error?: string;
   report?: ReportRef;
   /** Instructions its session has not received yet; the next execution sends them. */
@@ -74,6 +75,7 @@ type Execution = {
 type Outcome = {
   status: OutcomeKind | "paused" | "stopped";
   response: string;
+  truncated?: true;
   error?: string;
   report?: ReportRef;
   /** The parent turn that first received this outcome, not a read receipt. */
@@ -152,6 +154,7 @@ export class Coordinator {
   }
   beginTurn(): void {
     this.turn = Symbol();
+    this.reports.beginTurn();
   }
   get running(): boolean {
     return this.active !== 0;
@@ -214,6 +217,7 @@ export class Coordinator {
       // A worker winding down cannot answer the input waiting behind it.
       response:
         outcome?.response ?? (t.pending.length ? "" : (run?.draft ?? "")),
+      truncated: outcome?.truncated,
       error: outcome?.error,
       report: outcome?.report && { ...outcome.report },
       unsent: t.pending.length,
@@ -224,7 +228,7 @@ export class Coordinator {
   private queue(t: Task) {
     // A follow-up supersedes the whole outcome, not its cached report.
     if ("report" in t.state && t.state.report)
-      this.reports.release(t.state.report.id);
+      this.reports.releaseAfterDecision(t.state.report.id);
     t.state = { status: "queued" };
     this.live.add(t);
   }
@@ -405,11 +409,18 @@ export class Coordinator {
     // An interrupted or failed execution sends again what its session never saved.
     if (!report.inputPersisted && (report.interrupted || report.error))
       t.pending.unshift(run.input);
+    if (this.disposed) return status;
+    // A redirect continues the journal, not a result anyone can inspect.
+    if (status === "queued") {
+      this.queue(t);
+      this.emit();
+      this.admit();
+      return status;
+    }
     const failure =
       report.error &&
       report.error +
         (t.session === "lost" ? "; the session cannot continue" : "");
-    if (this.disposed) return status;
     try {
       const captured = captureReport(
         {
@@ -422,21 +433,17 @@ export class Coordinator {
         },
         this.reports,
       );
-      if (status === "queued") {
-        this.reports.release(captured.report.id);
-        t.state = { status };
-      } else {
-        t.state = {
-          status,
-          delivered: false,
-          response: superseded ? "" : captured.response,
-          error:
-            superseded && failure
-              ? `Follow-up not sent: ${t.session === "lost" ? "the session cannot continue" : "the previous execution failed"}. See the execution report.`
-              : captured.error,
-          report: captured.report,
-        };
-      }
+      t.state = {
+        status,
+        delivered: false,
+        response: superseded ? "" : captured.response,
+        truncated: superseded ? undefined : captured.truncated,
+        error:
+          superseded && failure
+            ? `Follow-up not sent: ${t.session === "lost" ? "the session cannot continue" : "the previous execution failed"}. See the execution report.`
+            : captured.error,
+        report: captured.report,
+      };
     } catch (error) {
       t.state = {
         status: status === "paused" || status === "stopped" ? status : "failed",
@@ -449,7 +456,7 @@ export class Coordinator {
       };
     }
     if (status === "stopped") return status; // Its stop removes it.
-    this.emit(t.state.status !== "queued");
+    this.emit(true);
     if (isSettled(t.state.status)) {
       try {
         this.onSettled?.();
@@ -606,7 +613,7 @@ export class Coordinator {
   markDelivered(views: readonly TaskView[]): void {
     let changed = false;
     for (const view of views) {
-      if (view.report) this.reports.release(view.report.id);
+      if (view.report) this.reports.releaseAfterDecision(view.report.id);
       const outcome = view[source];
       const task = this.tasks.get(view.id);
       if (!outcome || task?.state !== outcome || !isUpdate(outcome)) continue;

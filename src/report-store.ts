@@ -25,7 +25,9 @@ type Entry = Buffered | { bytes: number; file: string; displaced?: true };
 export class ReportStore {
   private readonly nextId = idSequence("r");
   private readonly entries = new Map<string, Entry>();
-  // Displaced reports outlive their FIFO slot only through the first handoff.
+  // A result handed off in turn N can first be acted on in turn N+1.
+  private handedOff = new Set<string>();
+  private deciding = new Set<string>();
   private readonly released = new Map<string, string>();
   private memoryBytes = 0;
   private directory?: string;
@@ -44,12 +46,23 @@ export class ReportStore {
     return file;
   }
 
-  /** End first-handoff protection, without invalidating the reference just returned. */
-  release(id: string): void {
+  /** A second observation cannot extend first-delivery protection. */
+  releaseAfterDecision(id: string): void {
     const entry = this.entries.get(id);
-    if (!entry) return;
-    if ("buffer" in entry) entry.pending = false;
-    else if (entry.displaced) this.released.set(id, entry.file);
+    if (!entry || this.deciding.has(id) || this.released.has(id)) return;
+    if ("buffer" in entry ? entry.pending : entry.displaced)
+      this.handedOff.add(id);
+  }
+
+  beginTurn(): void {
+    for (const id of this.deciding) {
+      const entry = this.entries.get(id);
+      if (!entry) continue;
+      if ("buffer" in entry) entry.pending = false;
+      else if (entry.displaced) this.released.set(id, entry.file);
+    }
+    this.deciding = this.handedOff;
+    this.handedOff = new Set();
   }
 
   put(
@@ -63,6 +76,7 @@ export class ReportStore {
     } = {},
   ): ReportRef {
     if (this.disposed) throw new Error("Report store disposed");
+    // Advancing a turn alone must not break a multi-page read.
     for (const [oldId, file] of this.released) {
       if (references?.has(oldId)) continue;
       rmSync(file, { force: true });
@@ -85,7 +99,12 @@ export class ReportStore {
     }
     if (excess > 0) {
       const file = this.spill(id, buffer);
-      this.entries.set(id, { bytes, file });
+      // Only a genuinely over-budget report needs the file until teardown.
+      this.entries.set(id, {
+        bytes,
+        file,
+        displaced: bytes <= REPORT_CACHE_BYTES ? true : undefined,
+      });
       return { id, bytes, file };
     }
     for (const [oldId, entry] of victims) {
@@ -155,6 +174,8 @@ export class ReportStore {
     if (this.directory)
       rmSync(this.directory, { recursive: true, force: true });
     this.entries.clear();
+    this.handedOff.clear();
+    this.deciding.clear();
     this.released.clear();
     this.memoryBytes = 0;
     this.disposed = true;

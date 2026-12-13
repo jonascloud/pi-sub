@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "vitest";
 import type { TaskView } from "../src/coordinator.ts";
 import { task } from "./fixtures/task.ts";
-import { ReportStore } from "../src/report-store.ts";
+import { REPORT_CACHE_BYTES, ReportStore } from "../src/report-store.ts";
 import {
   captureReport,
+  deliveryText,
   ENVELOPE_BYTES,
   INLINE_BYTES,
   PREVIEW_BYTES,
@@ -144,6 +145,37 @@ test("paging preserves which question was new beyond the preview", () => {
   }
 });
 
+test("inspection retains the working answer independently of report size and expiry", () => {
+  const response = "✓".repeat(630);
+  const items = ["short", "long ".repeat(32)].map((description, i) =>
+    capture({ id: String(i), description, response }),
+  );
+  expect(items[0].report.bytes).toBeLessThan(INLINE_BYTES);
+  expect(items[1].report.bytes).toBeGreaterThan(INLINE_BYTES);
+  const long = capture({ id: "long", response: response.repeat(2) });
+  const wait = prepareToolResult([...items, long], store, "wait");
+  expect(JSON.parse(wait.result.content[0].text).updates).toEqual([
+    { id: "0", response },
+    { id: "1", response },
+    {
+      id: "long",
+      response: excerpt(long.response, PREVIEW_BYTES),
+      report: long.report,
+    },
+  ]);
+  for (const t of [...items, long]) store.releaseAfterDecision(t.report.id);
+  store.beginTurn();
+  store.beginTurn();
+  store.put("x".repeat(REPORT_CACHE_BYTES));
+  for (const t of [...items, long]) {
+    expect(() => store.read(t.report.id)).toThrow(/no longer available/);
+    const { result } = prepareToolResult([{ ...t, delivered: true }], store);
+    expect(JSON.parse(result.content[0].text)[0].response).toBe(
+      t === long ? excerpt(response.repeat(2), INLINE_BYTES) : response,
+    );
+  }
+});
+
 test("a spilled group of inline replies exposes each finding and its individual report", () => {
   const tasks = Array.from({ length: 6 }, (_, i) =>
     capture({
@@ -168,6 +200,63 @@ test("a spilled group of inline replies exposes each finding and its individual 
       expect(JSON.parse(complete(a.report.id)).response).toBe(t.response);
     }
   }
+});
+
+test("an explicit group inspection can revisit results without turning them into updates", () => {
+  const tasks = Array.from({ length: 6 }, (_, i) =>
+    capture({
+      id: String(i),
+      delivered: true,
+      response: "Seen " + "x".repeat(1500),
+    }),
+  );
+  const { result } = prepareToolResult(tasks, store);
+  const text = result.content[0].text;
+  const payload = JSON.parse(text);
+  expect(payload.previousCount).toBe(tasks.length);
+  expect(payload.previous.map((t: TaskView) => t.id)).toEqual(
+    tasks.map((t) => t.id),
+  );
+  expect(deliveryText(text)).toContain("Seen ");
+  expect(payload.answers).toBeUndefined();
+  expect(
+    JSON.parse(prepareToolResult(tasks, store, "wait").result.content[0].text)
+      .updates,
+  ).toEqual([]);
+});
+
+test("complete answers win over more expensive previews with links", () => {
+  const response = "v".repeat(509) + "PASS";
+  const tasks = Array.from({ length: 13 }, (_, i) =>
+    capture({ id: "t123456789012" + String(100 + i), response }),
+  );
+  tasks.push(capture({ id: "long", response: "w".repeat(1450) }));
+  const { result } = prepareToolResult(tasks, store, "wait");
+  const text = result.content[0].text;
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
+  expect(JSON.parse(text).answers.slice(0, 13)).toEqual(
+    tasks.slice(0, 13).map(({ id }) => ({ id, response })),
+  );
+});
+
+test("holds and short findings survive pressure from expensive previews", () => {
+  const tasks = Array.from({ length: 35 }, (_, i) =>
+    capture({
+      id: "t123456789012" + String(100 + i),
+      response: "x".repeat(900),
+      operatorPaused: i < 4 || undefined,
+    }),
+  );
+  const held = tasks.slice(0, 4).map((t) => t.id);
+  tasks.push(capture({ id: "expensive", response: "\0".repeat(250) }));
+  tasks.push(capture({ id: "short", response: "Ready." }));
+  const { result } = prepareToolResult(tasks, store, "wait");
+  const text = result.content[0].text;
+  const payload = JSON.parse(text);
+  expect(payload.operatorPaused).toEqual(held);
+  expect(payload.answers).toHaveLength(tasks.length - 1);
+  expect(payload.answers.at(-1)).toEqual({ id: "short", response: "Ready." });
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
 });
 
 test("questions and failures lead, then breadth takes precedence over detail", () => {
