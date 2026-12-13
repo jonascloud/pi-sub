@@ -236,6 +236,13 @@ test("changing the subagent model affects only new tasks, not the parent or a co
     "worker-test/fake:off",
     "worker-test/other:high",
   ]);
+  const guidance = (await readFile(join(h.cwd, "parent-guidance"), "utf8"))
+    .trim()
+    .split("\n");
+  expect(guidance).toEqual([
+    expect.stringContaining("worker-test/fake:off"),
+    expect.stringContaining("worker-test/other:high"),
+  ]);
   // Count actual journal usage once across two tasks and a continuation.
   const childTokens = originalTokens + freshTokens;
   const parentTokens = (await h.client.getMessages()).reduce(

@@ -121,7 +121,7 @@ export function resolveSettings(ctx: ExtensionContext): {
   return { execution: { ...choice, thinking }, maxWorkers };
 }
 
-function modelLabel(choice: ReturnType<typeof loadModel>): string {
+export function modelLabel(choice: ReturnType<typeof loadModel>): string {
   return choice
     ? `${choice.provider}/${choice.model}:${choice.thinking}`
     : "not configured";

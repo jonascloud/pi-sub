@@ -87,6 +87,15 @@ async function respond({ messages }, { signal } = {}) {
   } else if (prompt.startsWith("integration:")) {
     const [, scenario, arg, offset] = prompt.split(":");
     if (!last) {
+      if (scenario === "start" && process.env.WORKER_TEST_MODEL_TRACE) {
+        const system = messages.findLast(
+          (m) => m.role === "system" && m.sections?.pi_sub,
+        );
+        appendFileSync(
+          "parent-guidance",
+          JSON.stringify(system?.sections.pi_sub) + "\n",
+        );
+      }
       switch (scenario) {
         case "batch":
           return call(

@@ -10,7 +10,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Coordinator, type TaskView } from "./src/coordinator.ts";
-import { configureSettings, resolveSettings } from "./src/settings.ts";
+import {
+  configureSettings,
+  modelLabel,
+  resolveSettings,
+} from "./src/settings.ts";
 import {
   errorResult,
   readReport,
@@ -29,9 +33,9 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 });
 
 /** One stable instruction section; replies carry observations, not a manual. */
-const guidance = `Keep problem framing, integration and user communication. Delegate when specifying and checking a result is cheaper than producing it yourself, or parallel work saves meaningful time. Group related investigation; parallelize independent results. Give each child a bounded goal, decisive context, constraints and a clear test of success. Share paths, not copied files. Children share the workspace and native instructions, not your conversation or UI. Give overlapping edits to one writer.
-Work on something independent while children run. When blocked on their results, wait for those IDs together instead of repeating their investigation. Replies arrive automatically. Check decisive evidence once it arrives. Resolve new blockers before waiting again. Take over if a retry fails the same way. Read only needed report pages; preserve material findings before eviction or session change.
-Interrupting you leaves children running. Only the user can release a /sub:pause. Use reports internally. No acknowledgement or cleanup call is required.`;
+const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Delegate work whose findings you need but whose working context you don't, or independent work that saves time. Do small direct checks yourself. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
+Work independently, then wait together on the IDs you need. Replies arrive automatically. Integrate supported findings; check gaps, conflicts and high-impact assumptions rather than repeating the investigation. Use sub_message on the same ID for related questions or changes: the child resumes its own Pi session. Resolve blockers before waiting again. Take over after a repeated failure.
+Interrupting you leaves children running. Only the user can release a /sub:pause. Keep material conclusions here before session changes. No acknowledgement or cleanup call is required.`;
 
 const reason = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -159,7 +163,8 @@ export default function piSub(pi: ExtensionAPI): void {
     // Task state never belongs in the cached prompt prefix.
     let section = guidance;
     try {
-      resolveSettings(ctx);
+      const { execution } = resolveSettings(ctx);
+      section += `\nConfigured for new tasks: ${modelLabel(execution)}. Existing tasks keep their assigned model and thinking level.`;
     } catch (error) {
       section += `\n\nCannot start new subagents: ${reason(error)}`;
     }
@@ -330,7 +335,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Redirect work or follow up on a later turn. A failed task resends unsaved input unless its session is lost.",
+        "Continue the same session with a follow-up, or redirect active work. New outcomes require a later turn. Failed tasks resend unsaved input unless the session is lost.",
       parameters: Type.Object(
         { id: Type.String(), message: Type.String({ minLength: 1 }) },
         { additionalProperties: false },
@@ -354,7 +359,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Inspect tasks, or page a report. wait returns states in ID order and only new updates; it joins the group or returns early on a new question, failure, pause, timeout or steering. Optional finish closes the whole group only on a later turn after delivery.",
+        "Inspect current results by task ID without running a child, or page a report. wait joins in ID order with only new updates; a new question, failure, pause, timeout or steering releases it early. Optional finish gives up further contact with the group on a later turn after delivery.",
       parameters: Type.Object(
         {
           ids: Type.Optional(taskIds),
