@@ -2,8 +2,14 @@ import type {
   MessageRenderer,
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import {
+  Text,
+  truncateToWidth,
+  visibleWidth,
+  type Component,
+} from "@earendil-works/pi-tui";
 import { taskLabel } from "./ids.ts";
+import { modelLabel, type ModelChoice } from "./models.ts";
 import { isSettled } from "./outcome.ts";
 import {
   countStatuses,
@@ -11,7 +17,7 @@ import {
   reportLink,
   deliveryText,
   sanitize,
-  type TaskDetails,
+  type TaskDetails as CurrentDetails,
 } from "./reports.ts";
 import type { ReportRef } from "./report-store.ts";
 
@@ -30,7 +36,16 @@ type Args = {
   wait?: boolean;
   finish?: boolean;
 };
-type Line = { text: string; style?: "title" | "accent" | "error" | "muted" };
+// Saved transcripts can also contain a preformatted provider/model:thinking label.
+type Assignment = ModelChoice | string;
+type TaskDetails = Omit<CurrentDetails, "execution"> & {
+  execution?: Assignment;
+};
+type Line = {
+  text: string;
+  assignment?: Assignment;
+  style?: "title" | "accent" | "error" | "muted";
+};
 type Theme = Parameters<MessageRenderer>[2];
 
 const labels: Record<string, string> = {
@@ -66,6 +81,35 @@ function taskGroup(details: unknown): TaskGroup {
   };
 }
 
+/** Keep the task readable before spending columns on secondary metadata. */
+export function taskRow(
+  title: string,
+  assignment: Assignment | undefined,
+  width: number,
+  theme: Pick<Theme, "fg">,
+  preserveTitle = false,
+): string {
+  if (assignment) {
+    const minimum = preserveTitle ? visibleWidth(title) : 36;
+    const labels =
+      typeof assignment === "string"
+        ? [assignment]
+        : [`${assignment.model} · ${assignment.thinking}`, assignment.model];
+    for (const label of labels) {
+      if (typeof label !== "string") continue;
+      const model = oneLine(label);
+      const room = width - visibleWidth(model) - 2;
+      if (room >= minimum)
+        return (
+          truncateToWidth(title, room, "…", true) +
+          "  " +
+          theme.fg("muted", model)
+        );
+    }
+  }
+  return truncateToWidth(title, width);
+}
+
 /** Collapsed rows are single truncated lines; expanded text wraps. */
 function rows(lines: Line[], theme: Theme, pad: number): Component {
   return {
@@ -75,17 +119,15 @@ function rows(lines: Line[], theme: Theme, pad: number): Component {
       );
       const room = Math.floor(width) - padding.length * 2;
       if (room < 1) return [];
-      return lines.map(({ text, style }) => {
-        const line = truncateToWidth(oneLine(text, 4096), room);
-        return (
-          padding +
-          (style === "title"
+      return lines.map(({ text, style, assignment }) => {
+        const line = oneLine(text, 4096);
+        const title =
+          style === "title"
             ? theme.bold(line)
             : style
               ? theme.fg(style, line)
-              : line) +
-          padding
-        );
+              : line;
+        return padding + taskRow(title, assignment, room, theme) + padding;
       });
     },
     invalidate() {},
@@ -118,7 +160,7 @@ function taskTitle(task: TaskDetails): Line {
 
 function taskSummary(task: TaskDetails): Line[] {
   return [
-    taskTitle(task),
+    { ...taskTitle(task), assignment: task.execution },
     ...(typeof task.error === "string" && task.error
       ? [{ text: task.error, style: "error" as const }]
       : []),
@@ -175,10 +217,15 @@ function groupLines(
 }
 
 function taskMetadata(task: TaskDetails): Line[] {
+  const { execution } = task;
+  const label =
+    typeof execution === "string"
+      ? execution
+      : execution && modelLabel(execution);
   return [
     taskTitle(task),
     { text: `ID: ${task.id}` },
-    { text: task.execution },
+    ...(label ? [{ text: label }] : []),
     { text: `Session: ${task.sessionFile}` },
     {
       text: `${task.elapsedMs} ms · ${task.turns} turns · ${task.toolUses} tools · ${task.tokens} tokens`,
@@ -266,7 +313,9 @@ export function taskToolRenderers(tool: Tool): ToolRenderers {
         sub_control: selection || (args.all === true ? "all tasks" : undefined),
       }[tool];
       const model =
-        tool === "sub_task" && typeof args.model === "string"
+        (context.expanded || context.isError) &&
+        tool === "sub_task" &&
+        typeof args.model === "string"
           ? ` · ${oneLine(args.model)}`
           : "";
       const head = `${action} · ${oneLine(name || "…", 80)}${model}`;

@@ -6,6 +6,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { Coordinator, Summary, TaskView } from "./coordinator.ts";
 import { taskLabel } from "./ids.ts";
 import { oneLine } from "./reports.ts";
+import { taskRow } from "./views.ts";
 
 const maxRows = 8;
 const activityCodes: Partial<Record<TaskView["status"], string>> = {
@@ -88,11 +89,14 @@ export function renderWidget(
       [taskLabel(task.id), task.description].filter(Boolean).join(" · "),
       60,
     );
-    return truncateToWidth(
+    return taskRow(
       theme.fg(state, head) +
         theme.bold(title) +
         (detail ? theme.fg("muted", ` · ${detail}`) : ""),
+      task.execution,
       width,
+      theme,
+      !!detail && (task.status === "question" || task.status === "failed"),
     );
   });
   if (open.length > shown.length)

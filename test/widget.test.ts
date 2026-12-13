@@ -88,7 +88,32 @@ test("gives new questions, failures and pauses priority when rows are scarce", (
     render([
       task({ description: "\x1b[31mRed\x07", response: "a\x1b]8;;x\x07b" }),
     ])[0],
-  ).toBe("  cmd  1:05 #1 · Red · ab");
+  ).toMatch(/^  cmd  1:05 #1 · Red · ab +m · off$/);
+});
+
+test("long task titles leave room for the assignment, dropping thinking before the model", () => {
+  const running = task({
+    description: "Check releases " + "界".repeat(60),
+    execution: {
+      provider: "openai-codex",
+      model: "gpt-6.1-terra",
+      thinking: "medium",
+    },
+  });
+  const row = (width: number) => render([running], width)[0]!;
+  expect(row(80)).toMatch(/#1 · Check releases .*gpt-6.1-terra · medium$/);
+  expect(row(52)).toMatch(/#1 · Check releases .*gpt-6.1-terra$/);
+  expect(row(32)).toContain("#1 · Check");
+  const question = task({
+    ...running,
+    description: "Scope",
+    status: "question",
+    response: "Which deployment should I compare?",
+  });
+  expect(render([question], 80)[0]).toContain(question.response);
+  expect(render([question], 100)[0]).toContain("gpt-6.1-terra · medium");
+  for (let width = 1; width <= 100; width++)
+    expect(visibleWidth(row(width))).toBeLessThanOrEqual(width);
 });
 
 test("widget notifications and clock ticks request renders without listing tasks", ({

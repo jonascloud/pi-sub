@@ -3,7 +3,6 @@ import { Check } from "typebox/value";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { interrupts, isSettled, isUpdate } from "./outcome.ts";
 import type { TaskView } from "./coordinator.ts";
-import { modelLabel } from "./models.ts";
 import { ReportStore, type ReportRef } from "./report-store.ts";
 
 /** Raw UTF-8 result and preview limits; only the envelope counts JSON escapes. */
@@ -122,7 +121,7 @@ function taskDetails(task: TaskView) {
   return {
     id: task.id,
     description: oneLine(task.description),
-    execution: modelLabel(task.execution),
+    execution: task.execution,
     sessionFile: task.sessionFile,
     status: task.status,
     operatorPaused: task.operatorPaused || undefined,

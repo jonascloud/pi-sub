@@ -111,7 +111,7 @@ Removing a task discards its native journal, not its cached reports. Shutdown, r
 
 ## Views and usage
 
-The UI labels tasks by creation number (e.g. `#2`). Use the full ID from the expanded view for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks.
+The widget and transcript show each task’s number (e.g. `#2`), assigned model and thinking level when space permits. Expand to see the provider and full task ID for commands. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for the delivered text, including multiline replies, and the IDs, execution details and usage of the previewed tasks.
 
 The widget above the editor shows queued, active and paused work, operator holds and outcomes awaiting delivery. Delivered conversations without a hold fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
 

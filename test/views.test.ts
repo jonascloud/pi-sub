@@ -38,6 +38,11 @@ const taskSet = [
     id: second,
     status: "question",
     description: "Scope",
+    execution: {
+      provider: "local",
+      model: "vendor/reasoner",
+      thinking: "high",
+    },
     response: "Which scope?",
   }),
   task({
@@ -71,8 +76,10 @@ test("collapsed deliveries share a structured overview, including questions and 
   expect(rows).toEqual(messageView(replyBatch(taskSet, store)));
   expect(rows[0]).toMatch(/^5 tasks · .*1 question/);
   const overview = rows.join("\n");
-  expect(overview).toContain("Ready · #1 · Research\nA real reply");
-  expect(overview).toContain("Question · #2 · Scope\nWhich scope?");
+  expect(overview).toMatch(/Ready · #1 · Research +m · off\nA real reply/);
+  expect(overview).toMatch(
+    /Question · #2 · Scope +vendor\/reasoner · high\nWhich scope\?/,
+  );
   expect(overview).toContain(
     "A real error\nLast response: Partial answer\nUnsent instructions are kept.",
   );
@@ -133,6 +140,7 @@ test.for([false, true])(
         }
       }
       expect(expanded).toContain(`Question · #2 · Scope\nID: ${second}`);
+      expect(expanded).toContain("local/vendor/reasoner:high");
       expect(expanded).toContain("4 tokens");
       expect(expanded).toContain("Unsent instructions: 1");
       if (oversized) {
@@ -251,7 +259,7 @@ test("requests distinguish same-runtime tasks and name one result action", () =>
     >[2]).render(160)[0];
   };
   expect(call("sub_task", { description: "Check", model: "p/small:off" })).toBe(
-    "Delegate · Check · p/small:off",
+    "Delegate · Check",
   );
   expect(call("sub_message", { id: first })).toBe("Message · #1");
   expect(call("sub_message", { id: second })).toBe("Message · #2");
