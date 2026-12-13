@@ -29,9 +29,9 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 });
 
 /** One stable instruction section; replies carry observations, not a manual. */
-const guidance = `Delegate bounded work that can proceed independently and is worth the cost of briefing and integration. Give the goal, scope, constraints, success criteria and decisive context. Prefer paths to copied content. Children share files and native instructions, not your conversation or UI. Give overlapping edits to one writer.
-While children run, do useful work that does not depend on their results. When your next decision needs outstanding replies, wait on those task IDs. Replies arrive automatically. Address new failures or blocking questions before waiting again. Finish is optional and separate; use it only to give up further contact. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
-Interrupting you leaves children running. Only the user can release a /sub:pause. Use reports internally; surface only material results, blockers or user decisions. No acknowledgement is needed.`;
+const guidance = `Keep problem framing, integration and user communication. Delegate when specifying and checking a result is cheaper than producing it yourself, or parallel work saves meaningful time. Group related investigation; parallelize independent results. Give each child a bounded goal, decisive context, constraints and a clear test of success. Share paths, not copied files. Children share the workspace and native instructions, not your conversation or UI. Give overlapping edits to one writer.
+Work on something independent while children run. When blocked on their results, wait for those IDs together instead of repeating their investigation. Replies arrive automatically. Check decisive evidence once it arrives. Resolve new blockers before waiting again. Take over if a retry fails the same way. Read only needed report pages; preserve material findings before eviction or session change.
+Interrupting you leaves children running. Only the user can release a /sub:pause. Use reports internally. No acknowledgement or cleanup call is required.`;
 
 const reason = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -330,7 +330,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Redirect active work or follow up on a task. New outcomes require a later turn.",
+        "Redirect work or follow up on a later turn. A failed task resends unsaved input unless its session is lost.",
       parameters: Type.Object(
         { id: Type.String(), message: Type.String({ minLength: 1 }) },
         { additionalProperties: false },

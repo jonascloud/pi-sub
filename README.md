@@ -34,6 +34,8 @@ Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model
 | `sub_result` | Inspect, wait, finish or read a report. |
 | `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop discards tasks without undoing their work. New outcomes that beat a stop remain available. |
 
+Delegate a result you can specify and verify more cheaply than producing it yourself, or one that shortens the critical path. Keep framing and integration with the parent. Group related investigation in one child; use multiple children for independently useful results, not just because slots are free. Give overlapping edits to a single writer.
+
 Start tasks and carry on with independent work. Replies arrive automatically at a safe turn boundary or wake an idle parent. If the next decision depends on outstanding work, wait for just those tasks:
 
 ```js

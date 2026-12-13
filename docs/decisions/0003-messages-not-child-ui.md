@@ -24,7 +24,9 @@ Steering reaches the parent only after its current tools finish. It releases eve
 
 ## Instructions and presentation
 
-Keep guidance in a stable system-prompt section and operation-specific tool contracts. Task state belongs in conversation, not the cached prompt prefix. Some providers resend the whole conversation uncached when the prefix changes. Briefings give scope, success criteria and decisive context; replies carry evidence, verification, blockers and material risks. Native instructions need no second copy.
+Keep guidance in a stable system-prompt section and operation-specific tool contracts. Task state belongs in conversation, not the cached prompt prefix. Some providers resend the whole conversation uncached when the prefix changes. The parent frames the problem and integrates the work. Delegate independently useful results, not individual files or steps. Group related investigation when it avoids repeated setup and synthesis. Briefings give scope, success criteria and decisive context, not another copy of native instructions.
+
+A reply should cost less to check than to reproduce. Put the conclusion and strongest evidence first so even a short preview can support a decision. Include precise references, verification and material uncertainty. The parent checks consequential claims and takes over when repeating a failed approach would cost more than resolving the issue.
 
 Task and report IDs use a random decimal namespace and a local sequence. This keeps repeated references compact and makes accidental reuse across runtime changes unlikely. The UI shows the task sequence, not a shared prefix. Only the full ID addresses a task.
 
