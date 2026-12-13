@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Decision
 
-The user approves a default and optional additional Pi model assignments in `/sub:settings`. Each approval names a provider, model ID and thinking level together. The parent chooses among them for each new task, not from the full provider registry. Omission selects the default; an explicit choice must match its complete label. Match labels against approvals without parsing model IDs or inferring aliases. This is a choice of Pi catalog entry, not control over routing inside a provider or a virtual model.
+The user approves a default and optional additional Pi model assignments in `/sub:settings`. Each approval names a provider, model ID and thinking level together. Search narrows the settings list without changing the action. Adding an approval keeps the default; making an approval the default keeps the previous one available. Changing a thinking level replaces only that approval. The parent chooses among approvals for each new task, not from the full provider registry. Omission selects the default; an explicit choice must match its complete label. Match labels against approvals without parsing model IDs or inferring aliases. This is a choice of Pi catalog entry, not control over routing inside a provider or a virtual model.
 
 Store approvals together in the profile's `pi-sub-model.json`. The top-level choice is the default; `alternatives` is optional. Reject malformed or duplicate approvals. Check the original file under an exclusive staging file before replacing it so a stale dialog cannot restore a revoked approval. Save the independent concurrency limit separately.
 

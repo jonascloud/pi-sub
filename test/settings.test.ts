@@ -2,7 +2,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import {
+  initTheme,
+  type KeybindingsManager,
+  type ExtensionCommandContext,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import { getKeybindings, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import {
   configureSettings,
   modelGuidance,
@@ -107,17 +113,84 @@ test("unusable approvals stay out of guidance without falling back or blocking o
   expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
 });
 
-test("promoting an alternative keeps the previous default approved", async () => {
-  writeFileSync(config(), JSON.stringify({ ...saved, alternatives: [large] }));
+test("one terminal visit can search, allow, change thinking and promote without losing the default", async () => {
+  initTheme("dark");
+  writeFileSync(config(), JSON.stringify(saved));
+  const keys = getKeybindings() as KeybindingsManager;
+  const theme = {
+    bold: (t: string) => t,
+    fg: (_color: string, t: string) => t,
+  } as Theme;
+  const screens: string[] = [];
+  const actions = [
+    "high",
+    "Change thinking to medium",
+    "Make default (keep both)",
+  ];
   const ctx = context({
-    select: async (_title, items) =>
-      items.find(
-        (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
-      ),
+    select: async (_title, items) => {
+      const action = actions.shift();
+      expect(items).toContain(action);
+      return action;
+    },
+    custom: async (factory) => {
+      const tui = { requestRender: vi.fn() } as unknown as TUI;
+      return new Promise((resolve) => {
+        const component = factory(tui, theme, keys, resolve);
+        if ("then" in component) throw new Error("Expected synchronous menu");
+        if (!screens.length)
+          for (const key of "large") component.handleInput!(key);
+        screens.push(component.render(90).join("\n"));
+        expect(
+          component.render(24).every((line) => visibleWidth(line) <= 24),
+        ).toBe(true);
+        component.handleInput!(screens.length > 3 ? "\x1b" : "\r");
+      });
+    },
+  });
+  await configureSettings("", { ...ctx, mode: "tui" }, 4, vi.fn());
+  expect(screens[0]).toContain("Allow: p/large");
+  expect(screens[0]).not.toContain("vendor/small");
+  expect(screens[1]).toContain("Also allowed: p/large:high");
+  expect(screens[2]).toContain("Also allowed: p/large:medium");
+  expect(screens[3]).toContain("Default model: p/large:medium");
+  expect(resolveSettings(ctx).execution).toEqual({
+    ...large,
+    thinking: "medium",
+  });
+  expect(resolveSettings(ctx, "p/vendor/small:off").execution).toEqual(saved);
+  expect(() => resolveSettings(ctx, "p/large:high")).toThrow(/not approved/);
+});
+
+test("additional thinking levels are distinct approvals and removing the default requires a successor", async () => {
+  writeFileSync(config(), JSON.stringify(large));
+  const actions = [
+    "Default model: p/large:high",
+    "Allow another thinking level…",
+    "medium",
+    "Default model: p/large:high",
+    "Remove for new tasks",
+    undefined,
+    "Default model: p/large:high",
+    "Remove for new tasks",
+    "p/large:medium",
+  ];
+  const ctx = context({
+    select: async (_title, items) => {
+      const next = actions.shift();
+      if (next) expect(items).toContain(next);
+      return next;
+    },
   });
   await configureSettings("", ctx, 4, vi.fn());
+  expect(resolveSettings(ctx, "p/large:medium").execution.thinking).toBe(
+    "medium",
+  );
+  await configureSettings("", ctx, 4, vi.fn());
   expect(resolveSettings(ctx).execution).toEqual(large);
-  expect(resolveSettings(ctx, "p/vendor/small:off").execution).toEqual(saved);
+  await configureSettings("", ctx, 4, vi.fn());
+  expect(resolveSettings(ctx).execution.thinking).toBe("medium");
+  expect(() => resolveSettings(ctx, "p/large:high")).toThrow(/not approved/);
 });
 
 test("a competing writer cannot overwrite or remove an in-progress approval change", async () => {
@@ -126,7 +199,7 @@ test("a competing writer cannot overwrite or remove an in-progress approval chan
   writeFileSync(pending, "in progress");
   const ctx = context({
     select: async (_title, items) =>
-      items.includes("high") ? "high" : "p/large",
+      items.includes("high") ? "high" : "Allow: p/large",
   });
   await expect(
     configureSettings("large", ctx, 4, vi.fn()),
@@ -155,12 +228,12 @@ test("cancelling the thinking choice does not partially save the selected model"
   writeFileSync(config(), JSON.stringify(saved));
   const select = vi
     .fn<ExtensionCommandContext["ui"]["select"]>()
-    .mockResolvedValueOnce("p/large")
+    .mockResolvedValueOnce("Allow: p/large")
     .mockResolvedValueOnce(undefined);
   const ctx = context({ select });
   await configureSettings("large", ctx, 4, vi.fn());
   expect(select).toHaveBeenLastCalledWith(
-    "Thinking for p/large",
+    "Allow p/large · thinking",
     expect.arrayContaining(["high"]),
   );
   expect(resolveSettings(ctx)).toEqual({ execution: saved, maxWorkers: 4 });
@@ -190,16 +263,17 @@ test("saving a model preserves a concurrent change to the profile limit", async 
   writeFileSync(config(), JSON.stringify(saved));
   const ctx = context({
     select: async (_title, options) => {
-      if (!options.includes("high")) return "p/large";
+      if (!options.includes("high")) return "Allow: p/large";
       writeFileSync(limitConfig(), JSON.stringify({ maxWorkers: 7 }));
       return "high";
     },
   });
   await configureSettings("large", ctx, 4, vi.fn());
   expect(resolveSettings(ctx)).toEqual({
-    execution: { provider: "p", model: "large", thinking: "high" },
+    execution: saved,
     maxWorkers: 7,
   });
+  expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
 });
 
 test("a malformed saved limit blocks admission until repaired, without losing the model", async () => {

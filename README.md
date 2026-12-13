@@ -18,19 +18,27 @@ Use `/reload` after installation or source changes.
 
 ## Settings
 
-Open `/sub:settings` to configure delegation for your Pi profile:
+Open `/sub:settings` and type part of a model or provider name to search. `/sub:settings terra` opens the same list with a search already applied.
 
-- **Default model** — choose the model and thinking level to use when the parent does not specify one. Replacing the default removes the old choice for new tasks.
-- **Allow another model…** — approve an additional model and thinking level. Select an **Also allowed** entry to make it the default while keeping both, or remove it for new tasks.
-- **Max. parallel tasks** — the number of child executions one parent session may run at once (default: 4). Raising it admits waiting work immediately in the current session. Lowering it lets running work finish; no new execution starts until a slot is free.
+```text
+★ gpt-6.3-astra · high     Default · openai-codex
+✓ gpt-6.2-sol · medium     Allowed · openai-codex
+  Max. parallel tasks · 4
++ gpt-6.1-terra            openai-codex
+```
 
-Only the choices you approve are available for delegation, independently of the parent model and its cycling scope. With just a default, the parent cannot switch models. Queued work and follow-ups keep their assignment even if you remove it. To end an existing task, stop it.
+- **+** Select a model and its thinking level to allow it. The first approval becomes the default. Adding another keeps the existing default.
+- **✓** Select an allowed model to make it the default, change its thinking level, allow an additional level or remove it for new tasks.
+- **★** The default is used when the parent omits `model`. To remove it, approve a replacement first.
+- **Max. parallel tasks** limits simultaneous child executions (default: 4). Raising it admits queued work immediately. Lowering it lets running work finish.
 
-The parent sees available approvals with Pi's context windows and estimated input/output prices per million tokens, including longer-input tiers. These are catalog figures, not a spending limit or a bill. Unknown rates are not treated as free. A cheaper model can cost more overall if the parent must redo the work.
+Each confirmed change saves immediately. The terminal list stays open for more changes; Escape backs out of a choice or closes the list. RPC presents one edit per command. Changes affect new tasks, not queued work or follow-ups.
+
+The selection shows context size and Pi catalog prices per million input/output tokens, including longer-input tiers. These are estimates, not a spending limit or a bill. The parent sees only usable approvals. A cheaper model can cost more overall if the parent must redo the work.
 
 If the session limit differs from the profile limit, `/sub:settings` shows both. Opening or cancelling settings does not apply the profile limit; a session picks up changes saved elsewhere on its next successful `sub_task` call.
 
-Use `/sub:settings sonnet` to filter the default model picker to models matching `sonnet`. The model and limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration. If a crash leaves a `.tmp` file next to either setting, close Pi before deleting the leftover `.tmp` file.
+Model approvals and the limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration. If a crash leaves a `.tmp` file next to either setting, close Pi before deleting the leftover `.tmp` file.
 
 ## Parent tools
 

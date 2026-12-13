@@ -202,11 +202,17 @@ test("changing the subagent model affects only new tasks, not the parent or a co
     offered.push(options);
     return options.includes("high") ? "high" : options[0];
   });
-  expect(offered[0]).toEqual(["worker-test/other"]);
+  expect(offered[0]).toEqual(["Allow: worker-test/other"]);
+  await settings(h.client, "other", (items) =>
+    items.find(
+      (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
+    ),
+  );
   expect(JSON.parse(await readFile(h.config, "utf8"))).toEqual({
     provider: "worker-test",
     model: "other",
     thinking: "high",
+    alternatives: [{ provider: "worker-test", model: "fake", thinking: "off" }],
   });
   await h.ask(`refine-task:${first.id}`);
   expect(await h.toolJson("sub_message")).toMatchObject({ id: first.id });
@@ -275,12 +281,10 @@ test("the parent can select an approved assignment but cannot revive a revoked o
   const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
   const alternate = "worker-test/other:high";
   const request = `start-model:${alternate}`;
-  await settings(
-    h.client,
-    "",
-    (items) =>
-      items.find((item) => item.startsWith("Allow another")) ??
-      items.find((item) => item === "worker-test/other" || item === "high"),
+  await settings(h.client, "", (items) =>
+    items.find(
+      (item) => item === "Allow: worker-test/other" || item === "high",
+    ),
   );
   const { id } = await h.start(request);
   await h.ask(`wait:${id}`);
@@ -537,7 +541,6 @@ test("a saved slot limit gates new tasks; raising it admits queued work without 
   expect(offered).toEqual([
     [
       "Default model: worker-test/fake:off",
-      "Allow another model…",
       "Max. parallel tasks: 1 (session), 3 (profile)",
     ],
   ]);

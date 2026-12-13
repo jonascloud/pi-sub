@@ -20,6 +20,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  settingsMenu,
+  type MenuPosition,
+  type MenuRow,
+} from "./settings-menu.ts";
 
 interface SavedChoice {
   provider: string;
@@ -145,6 +150,25 @@ function saveConfig(
   }
 }
 
+function lookup(choice: SavedChoice, models: Model<Api>[]) {
+  const model = models.find(
+    (m) => m.provider === choice.provider && m.id === choice.model,
+  );
+  const thinking =
+    model &&
+    getSupportedThinkingLevels(model).find(
+      (level) => level === choice.thinking,
+    );
+  return {
+    label: modelLabel(choice),
+    model,
+    assignment:
+      model && thinking
+        ? { model, execution: { ...choice, thinking } }
+        : undefined,
+  };
+}
+
 /** Resolve only approved assignments, never arbitrary registry matches or aliases. */
 function settings(ctx: ExtensionContext) {
   const maxWorkers = readMaxWorkers();
@@ -154,23 +178,7 @@ function settings(ctx: ExtensionContext) {
       "No subagent model configured. Run /sub:settings to select one.",
     );
   const models = ctx.modelRegistry.getAvailable();
-  const choices = saved.map((choice) => {
-    const model = models.find(
-      (m) => m.provider === choice.provider && m.id === choice.model,
-    );
-    const thinking =
-      model &&
-      getSupportedThinkingLevels(model).find(
-        (level) => level === choice.thinking,
-      );
-    return {
-      label: modelLabel(choice),
-      assignment:
-        model && thinking
-          ? { model, execution: { ...choice, thinking } }
-          : undefined,
-    };
-  });
+  const choices = saved.map((choice) => lookup(choice, models));
   return { maxWorkers, choices };
 }
 
@@ -201,18 +209,21 @@ function tokens(n: number) {
   return n % 1000 === 0 ? `${n / 1000}k` : String(n);
 }
 
-function catalogInfo({ contextWindow, cost }: Model<Api>) {
+function catalogInfo({ contextWindow, cost }: Model<Api>, display = false) {
   const rates = ({ input, output }: ModelCostRates) =>
-    input || output ? `${input}/${output}` : "?";
-  const prices = cost
-    ? [
-        rates(cost),
-        ...(cost.tiers ?? []).map(
-          (t) => `>${tokens(t.inputTokensAbove)}: ${rates(t)}`,
-        ),
-      ].join(", ")
-    : "?";
-  return `${contextWindow ? tokens(contextWindow) : "?"} context, ${prices}`;
+    input || output
+      ? display
+        ? `$${input} in / $${output} out`
+        : `${input}/${output}`
+      : "?";
+  const parts = [
+    `${contextWindow ? tokens(contextWindow) : "?"} context`,
+    cost ? rates(cost) : "?",
+  ];
+  for (const tier of cost?.tiers ?? [])
+    parts.push(`>${tokens(tier.inputTokensAbove)}: ${rates(tier)}`);
+  if (display && cost && (cost.input || cost.output)) parts[1] += " per 1M";
+  return parts.join(display ? " · " : ", ");
 }
 
 /** Descriptive only. Admission rechecks the profile, including revocations. */
@@ -245,6 +256,66 @@ function settingValue(read: () => string): string {
   }
 }
 
+type Entry = MenuRow &
+  (
+    | { kind: "limit" }
+    | { kind: "add"; model: Model<Api> }
+    | { kind: "approved"; choice: SavedChoice }
+  );
+
+function approvedLabel(choice: SavedChoice, primary: SavedChoice) {
+  return `${choice === primary ? "Default model" : "Also allowed"}: ${modelLabel(choice)}`;
+}
+
+function menuRows(
+  choices: SavedChoice[],
+  models: Model<Api>[],
+  sessionLimit: number,
+): Entry[] {
+  const available = new Set(models);
+  const rows: Entry[] = choices.map((choice, index) => {
+    const { model, assignment: usable } = lookup(choice, models);
+    if (model) available.delete(model);
+    return {
+      kind: "approved",
+      choice,
+      value: approvedLabel(choice, choices[0]),
+      label: `${index === 0 ? "★" : "✓"} ${choice.model} · ${choice.thinking}`,
+      description: usable
+        ? `${index === 0 ? "Default" : "Allowed"} · ${choice.provider}`
+        : "Unavailable",
+      detail: usable
+        ? catalogInfo(usable.model, true)
+        : "Unavailable for new tasks",
+    };
+  });
+  const profileLimit = settingValue(() => String(readMaxWorkers()));
+  const limit =
+    String(sessionLimit) === profileLimit
+      ? String(sessionLimit)
+      : `${sessionLimit} (session), ${profileLimit} (profile)`;
+  const limitRow: Entry = {
+    kind: "limit",
+    value: `Max. parallel tasks: ${limit}`,
+    label: `Max. parallel tasks · ${limit}`,
+  };
+  if (choices.length) rows.push(limitRow);
+  for (const model of [...available].sort(
+    (a, b) => a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider),
+  )) {
+    rows.push({
+      kind: "add",
+      model,
+      value: `${choices.length ? "Allow" : "Set default"}: ${model.provider}/${model.id}`,
+      label: `+ ${model.id}`,
+      description: model.provider,
+      detail: catalogInfo(model, true),
+    });
+  }
+  if (!choices.length) rows.push(limitRow);
+  return rows;
+}
+
 export async function configureSettings(
   args: string,
   ctx: ExtensionCommandContext,
@@ -252,90 +323,126 @@ export async function configureSettings(
   onLimitChange: (maxWorkers: number) => void,
 ): Promise<void> {
   if (!ctx.hasUI) throw new Error("/sub:settings requires an interactive UI.");
-  let original: string | null | undefined;
-  let choices: SavedChoice[] | undefined;
-  try {
-    original = readText(modelFile);
-    choices = loadModels(original);
-  } catch (error) {
-    ctx.ui.notify(String(error), "warning");
-  }
-  const [current, ...others] = choices ?? [];
-  const filter = args.trim();
-  const label = current
-    ? modelLabel(current)
-    : choices
-      ? "not configured"
-      : "invalid";
-  const model = `Default model: ${label}`;
-  const allowed = others.map((c) => `Also allowed: ${modelLabel(c)}`);
-  const add = "Allow another model…";
-  const sessionLimit = String(effectiveMaxWorkers);
-  const profileLimit = settingValue(() => String(readMaxWorkers()));
-  const limitValue =
-    sessionLimit === profileLimit
-      ? sessionLimit
-      : `${sessionLimit} (session), ${profileLimit} (profile)`;
-  const limit = `Max. parallel tasks: ${limitValue}`;
-  const selected = filter
-    ? model
-    : await ctx.ui.select("Subagent settings", [
-        model,
-        ...allowed,
-        ...(current ? [add] : []),
-        limit,
-      ]);
-  if (selected === undefined) return;
-  if (selected === limit) return configureLimit(ctx, limit, onLimitChange);
-  if (original === undefined)
-    throw new Error("Cannot replace unreadable model settings.");
-
-  const save = (
-    primary: SavedChoice,
-    alternatives: SavedChoice[],
-    message: string,
-  ) => {
-    saveConfig(
-      modelFile,
-      alternatives.length ? { ...primary, alternatives } : primary,
-      original,
-    );
-    ctx.ui.notify(message, "info");
-  };
-  if (selected === model) {
-    const title = current
-      ? `Replace default: ${label}`
-      : "Choose the default model";
-    const choice = await pickModel(filter, ctx, title, current);
-    if (!choice) return;
-    const name = modelLabel(choice);
-    return save(
-      choice,
-      others.filter((c) => modelLabel(c) !== name),
-      `Default model: ${name}`,
-    );
-  }
-  if (!current) return;
-  if (selected === add) {
-    const choice = await pickModel("", ctx, "Allow for new tasks");
-    if (!choice) return;
-    const name = modelLabel(choice);
-    if (choices?.some((c) => modelLabel(c) === name)) {
-      ctx.ui.notify(`Already allowed: ${name}`, "info");
-      return;
+  const position: MenuPosition = { query: args.trim() };
+  do {
+    let original: string | null | undefined;
+    let choices: SavedChoice[] = [];
+    try {
+      original = readText(modelFile);
+      choices = loadModels(original);
+    } catch (error) {
+      ctx.ui.notify(String(error), "warning");
     }
-    return save(current, [...others, choice], `Also allowed: ${name}`);
-  }
-  const other = others[allowed.indexOf(selected)];
-  if (!other) return;
-  const name = modelLabel(other);
+    const models = ctx.modelRegistry.getAvailable();
+    const [current, ...others] = choices;
+    const save = (
+      primary: SavedChoice,
+      alternatives: SavedChoice[],
+      focus = primary,
+    ) => {
+      if (original === undefined)
+        throw new Error("Cannot replace unreadable model settings.");
+      saveConfig(
+        modelFile,
+        alternatives.length ? { ...primary, alternatives } : primary,
+        original,
+      );
+      position.query = "";
+      position.selected = approvedLabel(focus, primary);
+      if (ctx.mode !== "tui")
+        ctx.ui.notify(
+          `Default: ${modelLabel(primary)} · ${alternatives.length + 1} allowed`,
+          "info",
+        );
+    };
+
+    const row = await settingsMenu(
+      ctx,
+      menuRows(choices, models, effectiveMaxWorkers),
+      position,
+    );
+    if (!row) return;
+    if (row.kind === "limit") {
+      await configureLimit(ctx, row.value, (limit) => {
+        effectiveMaxWorkers = limit;
+        position.query = "";
+        position.selected = `Max. parallel tasks: ${limit}`;
+        onLimitChange(limit);
+      });
+    } else if (row.kind === "add") {
+      const choice = await pickLevel(
+        ctx,
+        row.model,
+        [],
+        current ? "Allow" : "Set default",
+      );
+      if (choice) {
+        if (current) save(current, [...others, choice], choice);
+        else save(choice, []);
+      }
+    } else {
+      const changed = await editApproval(ctx, choices, row.choice, models);
+      if (changed) save(changed.primary, changed.others, changed.focus);
+    }
+  } while (ctx.mode === "tui");
+}
+
+async function editApproval(
+  ctx: ExtensionCommandContext,
+  choices: SavedChoice[],
+  choice: SavedChoice,
+  models: Model<Api>[],
+) {
+  const { model, assignment } = lookup(choice, models);
+  const [primary, ...others] = choices;
+  const replacements = others.filter((c) => lookup(c, models).assignment);
+  const isDefault = primary === choice;
+  const levels = model ? unusedLevels(model, choices) : [];
   const promote = "Make default (keep both)";
+  const add = "Allow another thinking level…";
   const remove = "Remove for new tasks";
-  const action = await ctx.ui.select(name, [promote, remove]);
-  const rest = others.filter((c) => c !== other);
-  if (action === promote)
-    save(other, [current, ...rest], `Default model: ${name}`);
-  if (action === remove) save(current, rest, `Removed for new tasks: ${name}`);
+  const changes = levels.map((level) => `Change thinking to ${level}`);
+  const actions = [
+    ...(!isDefault && assignment ? [promote] : []),
+    ...changes,
+    ...(levels.length ? [add] : []),
+    ...(!isDefault || replacements.length ? [remove] : []),
+  ];
+  if (!actions.length) {
+    ctx.ui.notify("Allow another model before removing the default.", "info");
+    return;
+  }
+  const action = await ctx.ui.select(modelLabel(choice), actions);
+  if (!action || !actions.includes(action)) return;
+  const rest = others.filter((c) => c !== choice);
+  if (action === promote && !isDefault)
+    return { primary: choice, others: [primary, ...rest] };
+  if (action === remove && others.length) {
+    if (!isDefault) return { primary, others: rest };
+    const next = await ctx.ui.select(
+      "New default",
+      replacements.map(modelLabel),
+    );
+    const replacement = replacements.find((c) => modelLabel(c) === next);
+    if (replacement)
+      return {
+        primary: replacement,
+        others: others.filter((c) => c !== replacement),
+      };
+  }
+  if (action === add && model) {
+    const more = await pickLevel(ctx, model, choices, "Allow");
+    if (more) return { primary, others: [...others, more], focus: more };
+  }
+  const thinking = levels[changes.indexOf(action)];
+  if (thinking) {
+    const focus = { ...choice, thinking };
+    return {
+      primary: isDefault ? focus : primary,
+      others: others.map((c) => (c === choice ? focus : c)),
+      focus,
+    };
+  }
 }
 
 async function configureLimit(
@@ -356,62 +463,34 @@ async function configureLimit(
   ctx.ui.notify(`Max. parallel tasks: ${maxWorkers}`, "info");
 }
 
-async function pickModel(
-  filter: string,
+function unusedLevels(model: Model<Api>, choices: SavedChoice[]) {
+  return getSupportedThinkingLevels(model).filter(
+    (level) =>
+      !choices.some(
+        (c) =>
+          c.model === model.id &&
+          c.provider === model.provider &&
+          c.thinking === level,
+      ),
+  );
+}
+
+async function pickLevel(
   ctx: ExtensionCommandContext,
+  model: Model<Api>,
+  choices: SavedChoice[],
   title: string,
-  current?: SavedChoice,
 ): Promise<ModelChoice | undefined> {
-  const models = ctx.modelRegistry.getAvailable();
-  if (!models.length) {
+  const levels = unusedLevels(model, choices);
+  const label = `${model.provider}/${model.id}`;
+  if (!levels.length) {
     ctx.ui.notify(
-      "No models available. Configure a provider and try /sub:settings again.",
+      `No other supported thinking levels for ${label}.`,
       "warning",
     );
     return;
   }
-  const query = filter.toLowerCase();
-  const label = (m: (typeof models)[number]) => `${m.provider}/${m.id}`;
-  const currentModel = (m: (typeof models)[number]) =>
-    m.provider === current?.provider && m.id === current.model;
-  const matches = models
-    .filter((m) => label(m).toLowerCase().includes(query))
-    .sort(
-      (a, b) =>
-        Number(currentModel(b)) - Number(currentModel(a)) ||
-        label(a).localeCompare(label(b)),
-    );
-  if (!matches.length) {
-    ctx.ui.notify(`No available models match "${filter}".`, "info");
-    return;
-  }
-  const labels = matches.map(label);
-  const selected = await ctx.ui.select(title, labels);
-  if (selected === undefined) return;
-  const model = matches[labels.indexOf(selected)];
-  if (!model)
-    throw new Error(
-      "Selected model is no longer available. Run /sub:settings again.",
-    );
-  const levels = getSupportedThinkingLevels(model);
-  if (!levels.length) {
-    ctx.ui.notify(`No supported thinking levels for ${selected}.`, "warning");
-    return;
-  }
-  if (currentModel(model))
-    levels.sort(
-      (a, b) =>
-        Number(b === current?.thinking) - Number(a === current?.thinking),
-    );
-  const selectedThinking =
-    levels.length === 1
-      ? levels[0]
-      : await ctx.ui.select(`Thinking for ${selected}`, levels);
-  if (selectedThinking === undefined) return;
-  const thinking = levels.find((level) => level === selectedThinking);
-  if (!thinking)
-    throw new Error(
-      "Selected thinking level is not supported. Run /sub:settings again.",
-    );
-  return { provider: model.provider, model: model.id, thinking };
+  const selected = await ctx.ui.select(`${title} ${label} · thinking`, levels);
+  const thinking = levels.find((level) => level === selected);
+  if (thinking) return { provider: model.provider, model: model.id, thinking };
 }
