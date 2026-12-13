@@ -24,6 +24,7 @@ type Args = {
   offset?: number;
   description?: string;
   prompt?: string;
+  model?: string;
   message?: string;
   action?: string;
   wait?: boolean;
@@ -264,7 +265,11 @@ export function taskToolRenderers(tool: Tool): ToolRenderers {
         sub_result: args.report || selection,
         sub_control: selection || (args.all === true ? "all tasks" : undefined),
       }[tool];
-      const head = `${action} · ${oneLine(name || "…", 80)}`;
+      const model =
+        tool === "sub_task" && typeof args.model === "string"
+          ? ` · ${oneLine(args.model)}`
+          : "";
+      const head = `${action} · ${oneLine(name || "…", 80)}${model}`;
       if (!context.expanded)
         return rows([{ text: head, style: "title" }], theme, context.outputPad);
       const targets = ids.map((id) => `${taskLabel(id)} · ${id}`).join("\n");

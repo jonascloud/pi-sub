@@ -87,7 +87,7 @@ async function respond({ messages }, { signal } = {}) {
   } else if (prompt.startsWith("integration:")) {
     const [, scenario, arg, offset] = prompt.split(":");
     if (!last) {
-      if (scenario === "start" && process.env.WORKER_TEST_MODEL_TRACE) {
+      if (scenario.startsWith("start") && process.env.WORKER_TEST_MODEL_TRACE) {
         const system = messages.findLast(
           (m) => m.role === "system" && m.sections?.pi_sub,
         );
@@ -145,6 +145,13 @@ async function respond({ messages }, { signal } = {}) {
           return call(messageTask(arg ?? taskId()));
         case "failure":
           return call(task("integration:large-error"));
+        case "start-model":
+          return call(
+            fauxToolCall("sub_task", {
+              prompt: "Return a test response.",
+              model: prompt.slice("integration:start-model:".length),
+            }),
+          );
         case "read-via-wait":
         case "start":
           return call(task());

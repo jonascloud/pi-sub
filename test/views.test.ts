@@ -250,6 +250,9 @@ test("requests distinguish same-runtime tasks and name one result action", () =>
       typeof renderCall
     >[2]).render(160)[0];
   };
+  expect(call("sub_task", { description: "Check", model: "p/small:off" })).toBe(
+    "Delegate · Check · p/small:off",
+  );
   expect(call("sub_message", { id: first })).toBe("Message · #1");
   expect(call("sub_message", { id: second })).toBe("Message · #2");
   expect(call("sub_result", { ids: [first, second], wait: true })).toBe(

@@ -12,7 +12,7 @@ import { Type } from "typebox";
 import { Coordinator, type TaskView } from "./src/coordinator.ts";
 import {
   configureSettings,
-  modelLabel,
+  modelGuidance,
   resolveSettings,
 } from "./src/settings.ts";
 import {
@@ -33,7 +33,7 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 });
 
 /** One stable instruction section; replies carry observations, not a manual. */
-const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Delegate work whose findings you need but whose working context you don't, or independent work that saves time. Do small direct checks yourself. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
+const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Preserve quality first. Delegate to keep bulky working context out of this conversation or reduce total inference cost, including verification and rework. Use direct tools for cheap checks. Choose an approved model suited to the judgment required: ask for exact evidence when extraction suffices, stronger reasoning for ambiguous decisions. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
 Work independently, then wait together on the IDs you need. Replies arrive automatically. Integrate supported findings; check gaps, conflicts and high-impact assumptions rather than repeating the investigation. Use sub_message on the same ID for related questions or changes: the child resumes its own Pi session. Resolve blockers before waiting again. Take over after a repeated failure.
 Interrupting you leaves children running. Only the user can release a /sub:pause. Keep material conclusions here before session changes. No acknowledgement or cleanup call is required.`;
 
@@ -163,8 +163,7 @@ export default function piSub(pi: ExtensionAPI): void {
     // Task state never belongs in the cached prompt prefix.
     let section = guidance;
     try {
-      const { execution } = resolveSettings(ctx);
-      section += `\nConfigured for new tasks: ${modelLabel(execution)}. Existing tasks keep their assigned model and thinking level.`;
+      section += `\n${modelGuidance(ctx)}`;
     } catch (error) {
       section += `\n\nCannot start new subagents: ${reason(error)}`;
     }
@@ -216,7 +215,8 @@ export default function piSub(pi: ExtensionAPI): void {
   pi.on("agent_before_settle", deliverAtBoundary);
 
   pi.registerCommand("sub:settings", {
-    description: "Configure the subagent model and maximum parallel tasks.",
+    description:
+      "Configure the default and other allowed models, and maximum parallel tasks.",
     handler: (args, ctx) =>
       configureSettings(args, ctx, coordinator.maxWorkers, (limit) =>
         coordinator.setMaxWorkers(limit),
@@ -293,6 +293,13 @@ export default function piSub(pi: ExtensionAPI): void {
       parameters: Type.Object(
         {
           prompt: Type.String({ minLength: 1 }),
+          model: Type.Optional(
+            Type.String({
+              minLength: 1,
+              description:
+                "Exact approved provider/model:thinking for this task and follow-ups. Omit for the user’s default.",
+            }),
+          ),
           description: Type.Optional(
             Type.String({
               description:
@@ -307,7 +314,7 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
-          const { execution, maxWorkers } = resolveSettings(ctx);
+          const { execution, maxWorkers } = resolveSettings(ctx, args.model);
           const id = coordinator.start({
             maxWorkers,
             prompt: args.prompt,

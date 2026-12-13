@@ -271,6 +271,46 @@ test.each([
   20000,
 );
 
+test("the parent can select an approved assignment but cannot revive a revoked one", async () => {
+  const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
+  const alternate = "worker-test/other:high";
+  const request = `start-model:${alternate}`;
+  await settings(
+    h.client,
+    "",
+    (items) =>
+      items.find((item) => item.startsWith("Allow another")) ??
+      items.find((item) => item === "worker-test/other" || item === "high"),
+  );
+  const { id } = await h.start(request);
+  await h.ask(`wait:${id}`);
+  await settings(h.client, "", (items) =>
+    items.find(
+      (item) =>
+        item === `Also allowed: ${alternate}` || item.startsWith("Remove for"),
+    ),
+  );
+  await h.ask(request);
+  expect(await h.lastTool("sub_task")).toMatchObject({
+    isError: true,
+    content: [{ text: expect.stringMatching(/not approved/) }],
+  });
+  const guidance = (await readFile(join(h.cwd, "parent-guidance"), "utf8"))
+    .trim()
+    .split("\n");
+  expect(guidance[0]).toContain("worker-test/fake:off (default)");
+  expect(guidance[0]).toContain(alternate);
+  expect(guidance[1]).not.toContain(alternate);
+
+  await h.ask(`refine-task:${id}`);
+  await h.ask(`wait:${id}`);
+  const fresh = await h.start();
+  await h.ask(`wait:${fresh.id}`);
+  expect(
+    (await readFile(join(h.cwd, "model-requests"), "utf8")).trim().split("\n"),
+  ).toEqual([alternate, alternate, "worker-test/fake:off"]);
+}, 30000);
+
 test("a new question interrupts a join but does not interrupt or repeat on later joins", async () => {
   const h = await host();
   const { id: slow } = await h.start("start-large");
@@ -492,11 +532,12 @@ test("a saved slot limit gates new tasks; raising it admits queued work without 
   const offered: string[][] = [];
   await settings(h.client, "", (options) => {
     offered.push(options);
-    return options[1]; // Open the limit editor and cancel it.
+    return options.find((s) => s.startsWith("Max. parallel tasks"));
   });
   expect(offered).toEqual([
     [
-      "Model: worker-test/fake:off",
+      "Default model: worker-test/fake:off",
+      "Allow another model…",
       "Max. parallel tasks: 1 (session), 3 (profile)",
     ],
   ]);

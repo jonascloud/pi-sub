@@ -20,23 +20,36 @@ Use `/reload` after installation or source changes.
 
 Open `/sub:settings` to configure delegation for your Pi profile:
 
-- **Model** — choose the model and thinking level for new tasks. Existing tasks, including queued tasks and follow-ups, keep their original choice. The picker is independent of the parent model and its cycling scope; delegation requires an explicit, available model.
+- **Default model** — choose the model and thinking level to use when the parent does not specify one. Replacing the default removes the old choice for new tasks.
+- **Allow another model…** — approve an additional model and thinking level. Select an **Also allowed** entry to make it the default while keeping both, or remove it for new tasks.
 - **Max. parallel tasks** — the number of child executions one parent session may run at once (default: 4). Raising it admits waiting work immediately in the current session. Lowering it lets running work finish; no new execution starts until a slot is free.
 
-For a second context with the same model, select the parent's model and thinking level. A different model can be cheaper. Delegation can reduce the parent's context while increasing total tokens, cost and elapsed time. The parent sees the configured choice for new tasks, not a quality guarantee.
+Only the choices you approve are available for delegation, independently of the parent model and its cycling scope. With just a default, the parent cannot switch models. Queued work and follow-ups keep their assignment even if you remove it. To end an existing task, stop it.
+
+The parent sees available approvals with Pi's context windows and estimated input/output prices per million tokens, including longer-input tiers. These are catalog figures, not a spending limit or a bill. Unknown rates are not treated as free. A cheaper model can cost more overall if the parent must redo the work.
 
 If the session limit differs from the profile limit, `/sub:settings` shows both. Opening or cancelling settings does not apply the profile limit; a session picks up changes saved elsewhere on its next successful `sub_task` call.
 
-Use `/sub:settings sonnet` to go directly to models matching `sonnet`. The model and limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration.
+Use `/sub:settings sonnet` to filter the default model picker to models matching `sonnet`. The model and limit are stored independently in the Pi profile (`pi-sub-model.json` and `pi-sub-limit.json`); an existing model selection needs no migration. If a crash leaves a `.tmp` file next to either setting, close Pi before deleting the leftover `.tmp` file.
 
 ## Parent tools
 
 | Tool | Purpose |
 | --- | --- |
-| `sub_task` | Start work with `prompt` and an optional `description`. Returns the task ID and state immediately. |
+| `sub_task` | Start work with `prompt`, optional `description` and optional `model`. Returns the task ID and state immediately. |
 | `sub_message` | Send `{ id, message }` to the same session. A correction replaces active work after its process closes. |
 | `sub_result` | Inspect, wait, finish or read a report. |
 | `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop discards tasks without undoing their work. New outcomes that beat a stop remain available. |
+
+Omit `model` for the default. To choose another assignment, use its exact approved `provider/model:thinking` label. There is no fuzzy matching or automatic fallback. For example, if you have approved this choice:
+
+```js
+sub_task({
+  model: "openai-codex/gpt-6.1-terra:medium",
+  description: "Audit north rollout",
+  prompt: "Read north.log. Return the last two LIVE records verbatim, with line numbers."
+})
+```
 
 Delegate a coherent question when the findings matter more than the investigation history. Share paths, relevant decisions, constraints and what a good answer must establish. Use separate children for independent results and one writer per area. Check conflicts and consequential assumptions rather than repeating the investigation.
 
@@ -102,6 +115,7 @@ Usage is read from each child's saved journal after every execution and charged 
 
 ## Boundaries
 
+- Model approvals apply to Pi catalog selections, not to the underlying infrastructure of a provider or virtual model. Approve only providers and routers you trust.
 - Children load normal Pi resources from the same profile and working directory, including `AGENTS.md` and project context, but not the parent's conversation, runtime-only registrations or tool filters. The delegation tools are excluded to prevent recursion.
 - `--approve` conveys project trust, **not** approval of individual tools. Children have no interactive UI: `confirm` returns `false` and other dialogs return `undefined`. The parent model cannot grant human authorization.
 - Separate processes are not a filesystem sandbox. Interruption and replay do not guarantee exactly-once external effects.

@@ -25,7 +25,7 @@ export default function childGuard(pi: ExtensionAPI) {
   });
   pi.on("before_agent_start", (event, ctx) => {
     if (check(ctx)) return;
-    event.systemPromptOptions.sections.pi_sub = `Own the assigned investigation or change in the shared directory. Use your session history for follow-ups; recheck facts that may have changed. If blocked on a parent decision, start your final reply with exactly \`${NEEDS_INPUT}\` and the concrete question. Lead with the conclusion and its implications for the parent. Include decisive evidence, precise references, verification and material uncertainty. Keep exploration and raw output in this session. Answer follow-ups directly without recapping prior work.`;
+    event.systemPromptOptions.sections.pi_sub = `Own the assigned investigation or change in the shared directory. Use your session history for follow-ups; recheck facts that may have changed. If blocked on a parent decision, start your final reply with exactly \`${NEEDS_INPUT}\` and the concrete question. Lead with the conclusion and its implications for the parent. Include decisive evidence, precise references, verification and material uncertainty. Keep exploration and bulk output here. Preserve requested excerpts verbatim. Answer follow-ups directly without recapping prior work.`;
   });
   pi.on("before_provider_request", (_event, ctx) => {
     check(ctx);

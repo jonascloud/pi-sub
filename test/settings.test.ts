@@ -3,9 +3,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { configureSettings, resolveSettings } from "../src/settings.ts";
+import {
+  configureSettings,
+  modelGuidance,
+  resolveSettings,
+} from "../src/settings.ts";
 
 const saved = { provider: "p", model: "vendor/small", thinking: "off" };
+const large = { provider: "p", model: "large", thinking: "high" };
 let profile: string;
 const config = () => join(profile, "pi-sub-model.json");
 const limitConfig = () => join(profile, "pi-sub-limit.json");
@@ -24,7 +29,17 @@ function context(ui: Partial<ExtensionCommandContext["ui"]> = {}) {
     modelRegistry: {
       getAvailable: () => [
         { provider: "p", id: "vendor/small", reasoning: false },
-        { provider: "p", id: "large", reasoning: true },
+        {
+          provider: "p",
+          id: "large",
+          reasoning: true,
+          contextWindow: 500000,
+          cost: {
+            input: 1,
+            output: 5,
+            tiers: [{ inputTokensAbove: 272000, input: 2, output: 7.5 }],
+          },
+        },
       ],
     },
     ui: { notify: () => {}, ...ui },
@@ -34,6 +49,9 @@ function context(ui: Partial<ExtensionCommandContext["ui"]> = {}) {
 test.each([
   ["invalid JSON", "{"],
   ["incomplete choice", JSON.stringify({ provider: "p", model: "large" })],
+  ["duplicate choice", JSON.stringify({ ...saved, alternatives: [saved] })],
+  ["invalid alternative", JSON.stringify({ ...saved, alternatives: [{}] })],
+  ["invalid list", JSON.stringify({ ...saved, alternatives: large })],
   [
     "same model ID under the wrong provider",
     JSON.stringify({ ...saved, provider: "other" }),
@@ -43,6 +61,94 @@ test.each([
 ])("rejects %s instead of substituting an available execution", (_, data) => {
   writeFileSync(config(), data);
   expect(() => resolveSettings(context())).toThrow(/\/sub:settings/);
+});
+
+test("only exact approved assignments are selectable and priced, including the default", () => {
+  const ctx = context();
+  writeFileSync(config(), JSON.stringify({ ...saved, alternatives: [large] }));
+  expect(modelGuidance(ctx)).toContain(
+    "p/large:high — 500k context, 1/5, >272k: 2/7.5",
+  );
+  expect(modelGuidance(ctx)).toContain(
+    "p/vendor/small:off (default) — ? context, ?",
+  );
+  expect(resolveSettings(ctx, "p/vendor/small:off")).toEqual(
+    resolveSettings(ctx),
+  );
+  expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
+  for (const name of [
+    "large",
+    "p/large",
+    "other/large:high",
+    "p/large:off",
+    "P/large:high",
+    " p/large:high",
+    "",
+  ])
+    expect(() => resolveSettings(ctx, name)).toThrow(/not approved/);
+});
+
+test("unusable approvals stay out of guidance without falling back or blocking other choices", () => {
+  const ctx = context();
+  writeFileSync(
+    config(),
+    JSON.stringify({
+      ...saved,
+      thinking: "high",
+      alternatives: [large, { ...saved, model: "missing" }],
+    }),
+  );
+  const guidance = modelGuidance(ctx);
+  expect(guidance).toContain("Default unavailable");
+  expect(guidance).toContain("p/large:high");
+  expect(guidance).not.toMatch(/missing|vendor/);
+  expect(() => resolveSettings(ctx)).toThrow(/unsupported/);
+  expect(() => resolveSettings(ctx, "p/missing:off")).toThrow(/unavailable/);
+  expect(resolveSettings(ctx, "p/large:high").execution).toEqual(large);
+});
+
+test("promoting an alternative keeps the previous default approved", async () => {
+  writeFileSync(config(), JSON.stringify({ ...saved, alternatives: [large] }));
+  const ctx = context({
+    select: async (_title, items) =>
+      items.find(
+        (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
+      ),
+  });
+  await configureSettings("", ctx, 4, vi.fn());
+  expect(resolveSettings(ctx).execution).toEqual(large);
+  expect(resolveSettings(ctx, "p/vendor/small:off").execution).toEqual(saved);
+});
+
+test("a competing writer cannot overwrite or remove an in-progress approval change", async () => {
+  writeFileSync(config(), JSON.stringify(saved));
+  const pending = config() + ".tmp";
+  writeFileSync(pending, "in progress");
+  const ctx = context({
+    select: async (_title, items) =>
+      items.includes("high") ? "high" : "p/large",
+  });
+  await expect(
+    configureSettings("large", ctx, 4, vi.fn()),
+  ).rejects.toMatchObject({ code: "EEXIST" });
+  expect(readFileSync(pending, "utf8")).toBe("in progress");
+  expect(resolveSettings(ctx).execution).toEqual(saved);
+});
+
+test("a stale dialog cannot restore a revoked model", async () => {
+  writeFileSync(config(), JSON.stringify({ ...saved, alternatives: [large] }));
+  const ctx = context({
+    select: async (_title, items) => {
+      writeFileSync(config(), JSON.stringify(saved));
+      return items.find(
+        (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
+      );
+    },
+  });
+  await expect(configureSettings("", ctx, 4, vi.fn())).rejects.toThrow(
+    /changed/,
+  );
+  expect(() => resolveSettings(ctx, "p/large:high")).toThrow(/not approved/);
 });
 
 test("cancelling the thinking choice does not partially save the selected model", async () => {
@@ -67,7 +173,8 @@ test("rejecting a zero limit changes neither the profile nor the live session", 
   await configureSettings(
     "",
     context({
-      select: async (_title, options) => options[1],
+      select: async (_title, options) =>
+        options.find((i) => i.startsWith("Max. parallel tasks")),
       input: async () => "0",
       notify,
     }),

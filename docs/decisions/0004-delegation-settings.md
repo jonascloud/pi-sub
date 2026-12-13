@@ -4,9 +4,13 @@ Status: Accepted
 
 ## Decision
 
-The user sets the worker model, thinking level and maximum concurrent executions with `/sub:settings`. The parent chooses the work to delegate, not its model or resource limit. Store these choices in the Pi profile, independent of Pi's own settings and the shared project.
+The user approves a default and optional additional Pi model assignments in `/sub:settings`. Each approval names a provider, model ID and thinking level together. The parent chooses among them for each new task, not from the full provider registry. Omission selects the default; an explicit choice must match its complete label. Match labels against approvals without parsing model IDs or inferring aliases. This is a choice of Pi catalog entry, not control over routing inside a provider or a virtual model.
 
-Bind the model and thinking level to the task at creation. Require project trust and an exact, available choice; do not infer a default or silently substitute a model. Changing the model must not change an existing task’s queued execution or follow-up. Tell the parent the configured choice for new tasks at prompt preparation; resolve it again at creation. The task’s details show the actual assignment, even after a profile change.
+Store approvals together in the profile's `pi-sub-model.json`. The top-level choice is the default; `alternatives` is optional. Reject malformed or duplicate approvals. Check the original file under an exclusive staging file before replacing it so a stale dialog cannot restore a revoked approval. Save the independent concurrency limit separately.
+
+Bind the model and thinking level to the task at creation. Require project trust and an exact, available choice; do not infer a default or silently substitute a model. Changing the model must not change an existing task’s queued execution or follow-up. List only usable approvals at prompt preparation and check the current profile and native registry again at creation. An unavailable default does not disable explicit alternatives. The task’s details show the actual assignment, even after a profile change.
+
+Show context windows and Pi catalog input/output prices per million tokens, including tier thresholds. Treat missing or all-zero rates as unknown. Do not rank capabilities by price, infer a bill from catalog rates, or automatically escalate to a different model. The parent weighs the judgment needed, context kept out of its conversation and total expected cost, including verification and rework.
 
 Apply the concurrency limit at admission, not at task creation. Each parent session owns its slots. An increased limit admits waiting work immediately in the session that changed it. A decreased limit leaves active processes alone. Pending work waits until the active count is below the limit. Other sessions read the profile limit on their next successful `sub_task` call. The settings dialog shows both limits when they differ; viewing or cancelling it does not change admission.
 
