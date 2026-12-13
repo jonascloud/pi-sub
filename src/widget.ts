@@ -24,13 +24,6 @@ const code = (task: TaskView) =>
     : task.status === "active"
       ? task.activity || "thk"
       : (activityCodes[task.status] ?? "");
-const time = (ms: number) => {
-  const s = Math.floor(Math.max(0, ms) / 1000);
-  const minutes = `${Math.floor(s / 60) % 60}:${String(s % 60).padStart(2, "0")}`;
-  return s < 3600
-    ? minutes
-    : `${Math.floor(s / 3600)}:${minutes.padStart(5, "0")}`;
-};
 // Pi's footer format, without depending on its private component module.
 const tokens = (n: number) =>
   n < 1_000
@@ -78,25 +71,16 @@ export function renderWidget(
       : open;
   const lines = shown.map((task) => {
     const detail = oneLine(task.error ?? task.response, width);
-    const state =
-      task.status === "question"
-        ? "accent"
-        : task.status === "failed"
-          ? "error"
-          : "muted";
-    const head = `  ${code(task).padEnd(3)} ${time(task.elapsedMs).padStart(5)} `;
     const title = oneLine(
       [taskLabel(task.id), task.description].filter(Boolean).join(" · "),
       60,
     );
     return taskRow(
-      theme.fg(state, head) +
-        theme.bold(title) +
-        (detail ? theme.fg("muted", ` · ${detail}`) : ""),
-      task.execution,
+      task,
+      code(task),
+      theme.bold(title) + (detail ? theme.fg("muted", ` · ${detail}`) : ""),
       width,
       theme,
-      !!detail && (task.status === "question" || task.status === "failed"),
     );
   });
   if (open.length > shown.length)

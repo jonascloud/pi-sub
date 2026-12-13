@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { task as fixture } from "./fixtures/task.ts";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type {
   ExtensionUIContext,
   Theme,
@@ -88,10 +88,10 @@ test("gives new questions, failures and pauses priority when rows are scarce", (
     render([
       task({ description: "\x1b[31mRed\x07", response: "a\x1b]8;;x\x07b" }),
     ])[0],
-  ).toMatch(/^  cmd  1:05 #1 · Red · ab +m · off$/);
+  ).toMatch(/^m +cmd +1:05 +#1 · Red · ab$/);
 });
 
-test("long task titles leave room for the assignment, dropping thinking before the model", () => {
+test("task columns stay aligned across models, states and elapsed hours", () => {
   const running = task({
     description: "Check releases " + "界".repeat(60),
     execution: {
@@ -100,20 +100,28 @@ test("long task titles leave room for the assignment, dropping thinking before t
       thinking: "medium",
     },
   });
-  const row = (width: number) => render([running], width)[0]!;
-  expect(row(80)).toMatch(/#1 · Check releases .*gpt-6.1-terra · medium$/);
-  expect(row(52)).toMatch(/#1 · Check releases .*gpt-6.1-terra$/);
-  expect(row(32)).toContain("#1 · Check");
   const question = task({
-    ...running,
-    description: "Scope",
     status: "question",
-    response: "Which deployment should I compare?",
+    response: "Which scope?",
+    elapsedMs: 36661000,
+    execution: { provider: "p", model: "界".repeat(10), thinking: "high" },
   });
-  expect(render([question], 80)[0]).toContain(question.response);
-  expect(render([question], 100)[0]).toContain("gpt-6.1-terra · medium");
-  for (let width = 1; width <= 100; width++)
-    expect(visibleWidth(row(width))).toBeLessThanOrEqual(width);
+  const [a, b] = render([running, question], 140).map((line) =>
+    stripTerminalSequences(line),
+  );
+  expect(a).toMatch(/^gpt-6\.1-terra +cmd +1:05 +#1 · Check releases/);
+  expect(b).toMatch(
+    /^界+… +Question +10:11:01 #1 · Investigate · Which scope\?$/,
+  );
+  const column = (line: string, marker: string) =>
+    visibleWidth(line.slice(0, line.indexOf(marker)));
+  expect(column(a, "cmd")).toBe(column(b, "Question"));
+  expect(column(a, "1:05")).toBe(column(b, "10:11:01"));
+  expect(column(a, "#1")).toBe(column(b, "#1"));
+  expect(render([running], 32)[0]).toContain("#1 · Check");
+  for (let width = 1; width <= 140; width++)
+    for (const line of render([running, question], width))
+      expect(visibleWidth(line)).toBeLessThanOrEqual(Math.min(width, 96));
 });
 
 test("widget notifications and clock ticks request renders without listing tasks", ({

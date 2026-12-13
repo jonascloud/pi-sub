@@ -2,12 +2,7 @@ import type {
   MessageRenderer,
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
-import {
-  Text,
-  truncateToWidth,
-  visibleWidth,
-  type Component,
-} from "@earendil-works/pi-tui";
+import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { taskLabel } from "./ids.ts";
 import { modelLabel, type ModelChoice } from "./models.ts";
 import { isSettled } from "./outcome.ts";
@@ -43,7 +38,7 @@ type TaskDetails = Omit<CurrentDetails, "execution"> & {
 };
 type Line = {
   text: string;
-  assignment?: Assignment;
+  task?: TaskDetails;
   style?: "title" | "accent" | "error" | "muted";
 };
 type Theme = Parameters<MessageRenderer>[2];
@@ -81,33 +76,50 @@ function taskGroup(details: unknown): TaskGroup {
   };
 }
 
-/** Keep the task readable before spending columns on secondary metadata. */
+const time = (ms: number) => {
+  const s = Math.floor(Math.max(0, ms) / 1000);
+  if (s >= 100 * 3600) return `${Math.floor(s / 3600)}h`;
+  const minutes = `${Math.floor(s / 60) % 60}:${String(s % 60).padStart(2, "0")}`;
+  return s < 3600
+    ? minutes
+    : `${Math.floor(s / 3600)}:${minutes.padStart(5, "0")}`;
+};
+
+type RowTask = Pick<TaskDetails, "execution" | "elapsedMs" | "status">;
+
+/** Keep the task column still as the activity and clock change. */
 export function taskRow(
+  task: RowTask,
+  activity: string,
   title: string,
-  assignment: Assignment | undefined,
   width: number,
   theme: Pick<Theme, "fg">,
-  preserveTitle = false,
 ): string {
-  if (assignment) {
-    const minimum = preserveTitle ? visibleWidth(title) : 36;
-    const labels =
-      typeof assignment === "string"
-        ? [assignment]
-        : [`${assignment.model} · ${assignment.thinking}`, assignment.model];
-    for (const label of labels) {
-      if (typeof label !== "string") continue;
-      const model = oneLine(label);
-      const room = width - visibleWidth(model) - 2;
-      if (room >= minimum)
-        return (
-          truncateToWidth(title, room, "…", true) +
-          "  " +
-          theme.fg("muted", model)
-        );
-    }
-  }
-  return truncateToWidth(title, width);
+  const { execution } = task;
+  const model =
+    typeof execution === "string"
+      ? execution.replace(/^[^/]+\//, "").replace(/:[^:]+$/, "")
+      : execution?.model;
+  const color =
+    task.status === "question"
+      ? "accent"
+      : task.status === "failed"
+        ? "error"
+        : "muted";
+  const name =
+    width >= 50
+      ? truncateToWidth(oneLine(model || "—"), 16, "…", true) + " "
+      : "";
+  const clock = width >= 34 ? time(task.elapsedMs).padEnd(8) + " " : "";
+  const state = truncateToWidth(activity, 10, "…", true) + " ";
+  return truncateToWidth(
+    theme.fg("muted", name) +
+      theme.fg(color, state) +
+      theme.fg("muted", clock) +
+      title,
+    Math.min(96, width),
+    "…",
+  );
 }
 
 /** Collapsed rows are single truncated lines; expanded text wraps. */
@@ -119,7 +131,7 @@ function rows(lines: Line[], theme: Theme, pad: number): Component {
       );
       const room = Math.floor(width) - padding.length * 2;
       if (room < 1) return [];
-      return lines.map(({ text, style, assignment }) => {
+      return lines.map(({ text, style, task }) => {
         const line = oneLine(text, 4096);
         const title =
           style === "title"
@@ -127,7 +139,10 @@ function rows(lines: Line[], theme: Theme, pad: number): Component {
             : style
               ? theme.fg(style, line)
               : line;
-        return padding + taskRow(title, assignment, room, theme) + padding;
+        const row = task
+          ? taskRow(task, labels[task.status] ?? "Task", title, room, theme)
+          : truncateToWidth(title, room);
+        return padding + row + padding;
       });
     },
     invalidate() {},
@@ -144,23 +159,19 @@ function wrapped(text: string, pad: number): Component {
   };
 }
 
-function taskTitle(task: TaskDetails): Line {
-  return {
-    text: [
-      labels[task.status] ?? "Task",
-      taskLabel(task.id),
-      task.operatorPaused ? "Held by operator" : undefined,
-      task.description,
-    ]
-      .filter(Boolean)
-      .join(" · "),
-    style: task.status === "question" ? "accent" : "title",
-  };
+function taskName(task: TaskDetails) {
+  return [
+    taskLabel(task.id),
+    task.operatorPaused ? "Held by operator" : undefined,
+    task.description,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 function taskSummary(task: TaskDetails): Line[] {
   return [
-    { ...taskTitle(task), assignment: task.execution },
+    { text: taskName(task), task, style: "title" },
     ...(typeof task.error === "string" && task.error
       ? [{ text: task.error, style: "error" as const }]
       : []),
@@ -223,7 +234,7 @@ function taskMetadata(task: TaskDetails): Line[] {
       ? execution
       : execution && modelLabel(execution);
   return [
-    taskTitle(task),
+    { text: `${labels[task.status] ?? "Task"} · ${taskName(task)}` },
     { text: `ID: ${task.id}` },
     ...(label ? [{ text: label }] : []),
     { text: `Session: ${task.sessionFile}` },
