@@ -12,6 +12,7 @@ import {
   oneLine,
   readReport,
   replyBatch,
+  stopNotice,
   sanitize,
   errorResult,
   prepareToolResult,
@@ -239,21 +240,18 @@ test("complete answers win over more expensive previews with links", () => {
   );
 });
 
-test("holds and short findings survive pressure from expensive previews", () => {
+test("short findings survive pressure from expensive previews", () => {
   const tasks = Array.from({ length: 35 }, (_, i) =>
     capture({
       id: "t123456789012" + String(100 + i),
       response: "x".repeat(900),
-      operatorPaused: i < 4 || undefined,
     }),
   );
-  const held = tasks.slice(0, 4).map((t) => t.id);
   tasks.push(capture({ id: "expensive", response: "\0".repeat(250) }));
   tasks.push(capture({ id: "short", response: "Ready." }));
   const { result } = prepareToolResult(tasks, store, "wait");
   const text = result.content[0].text;
   const payload = JSON.parse(text);
-  expect(payload.operatorPaused).toEqual(held);
   expect(payload.answers).toHaveLength(tasks.length - 1);
   expect(payload.answers.at(-1)).toEqual({ id: "short", response: "Ready." });
   expect(Buffer.byteLength(text)).toBeLessThanOrEqual(ENVELOPE_BYTES);
@@ -348,11 +346,10 @@ test("small payloads keep all results on the wire but only eight prioritized dia
 
 test("a spilled wait counts delivered failures without repeating evidence or raising fresh attention", () => {
   const failed = task({
-    id: "held-failure",
+    id: "old-failure",
     status: "failed",
     delivered: true,
     error: "Stale evidence",
-    operatorPaused: true,
   });
   const tasks = [
     failed,
@@ -366,34 +363,30 @@ test("a spilled wait counts delivered failures without repeating evidence or rai
   expect(payload.summary).toContain("1201 failed");
   expect(payload.attentionCount).toBe(1);
   expect(payload.attention).toEqual([{ id: "ask", response: "Which API?" }]);
-  expect(payload.operatorPaused).toEqual([failed.id]);
   expect(JSON.parse(complete(payload.report.id))).toEqual({
     states: tasks.map((t) => t.status),
     updates: [{ id: "ask", response: "Which API?" }],
-    operatorPaused: [failed.id],
   });
   expect(
     result.details.tasks.find((t) => t.id === failed.id),
   ).not.toHaveProperty("error", failed.error);
 });
 
-test("operator holds are explicit independently of status and absent for model pauses", () => {
-  const held = task({ id: "held", status: "question", operatorPaused: true });
-  const paused = task({ id: "paused", status: "paused" });
-  const wire = (value: TaskView | TaskView[]) =>
-    JSON.parse(prepareToolResult(value, store).result.content[0]!.text);
-  expect(wire(held)).toMatchObject({
-    status: "question",
-    operatorPaused: true,
-  });
-  expect(wire(paused)).toEqual({ id: "paused", status: "paused" });
-  expect(wire([paused, held])).toMatchObject([
-    { status: "paused" },
-    { status: "question", operatorPaused: true },
-  ]);
-  expect(replyBatch([held], store).content).toContain(
-    "Subagent held is held by the operator.",
+test("a stop notice keeps every paused ID addressable within the handoff budget", () => {
+  const paused = Array.from({ length: 100 }, (_, i) =>
+    task({ status: "paused", id: "task-" + i, description: "界".repeat(90) }),
   );
+  const { content } = stopNotice(paused, store);
+  expect(Buffer.byteLength(content)).toBeLessThanOrEqual(ENVELOPE_BYTES);
+  const summary = JSON.parse(content);
+  expect(summary.summary).toContain("100 tasks");
+  const report = complete(summary.report.id);
+  expect(
+    report
+      .split("\n")
+      .slice(1)
+      .map((row) => row.split(":")[0]),
+  ).toEqual(paused.map((t) => t.id));
 });
 
 test("pages stay small even for escaped controls and preserve character boundaries", () => {

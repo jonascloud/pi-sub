@@ -153,15 +153,14 @@ test.for([false, true])(
   },
 );
 
-test("inline tool deliveries expand decoded multiline text and distinguish operator holds", ({
+test("inline tool deliveries expand decoded multiline text and distinguish pauses from failures", ({
   onTestFinished,
 }) => {
   const store = new ReportStore();
   onTestFinished(() => store.dispose());
-  const held = task({
+  const failure = task({
     id: first,
     status: "failed",
-    operatorPaused: true,
     response: 'First "quote"\nSecond \\path\n\x1b[31mThird\x1b[0m\x07',
     error: "Evidence\nDetails",
     report: store.put("Full evidence"),
@@ -173,9 +172,9 @@ test("inline tool deliveries expand decoded multiline text and distinguish opera
     description: "Rethink",
   });
   for (const mode of ["inspect", "wait"] as const) {
-    const result = prepareToolResult([held, paused], store, mode).result;
+    const result = prepareToolResult([failure, paused], store, mode).result;
     const collapsed = toolView(result).join("\n");
-    expect(collapsed).toMatch(/error +0:00 #1 held · Research/);
+    expect(collapsed).toMatch(/error +0:00 #1 Research/);
     expect(collapsed).toMatch(/pause +0:00 #2 Rethink/);
     const expanded = toolView(result, true)
       .map((line) => line.trimEnd())
@@ -184,13 +183,10 @@ test("inline tool deliveries expand decoded multiline text and distinguish opera
       'Evidence\nDetails\n\nLast response:\nFirst "quote"\nSecond \\path\nThird',
     );
     expect(expanded).toContain("Unsent instructions: 2");
-    expect(expanded).toContain(`Report: ${held.report!.id}`);
+    expect(expanded).toContain(`Report: ${failure.report!.id}`);
     expect(expanded).not.toMatch(/[\x07\x1b]|\\u00/);
     expect(result.details.tasks[0]!.preview).not.toContain("\n");
   }
-  expect(messageView(replyBatch([held], store)).join("\n")).toContain(
-    "held · Research",
-  );
 });
 
 test("collapsed rows stay bounded even when every task fits on the wire", ({

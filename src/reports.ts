@@ -88,8 +88,7 @@ function update(
 
 function commandResult(task: TaskView) {
   const { id, status } = task;
-  const operatorPaused = task.operatorPaused || undefined;
-  if (isUpdate(task)) return { ...update(task), status, operatorPaused };
+  if (isUpdate(task)) return { ...update(task), status };
   if (status === "paused")
     return {
       id,
@@ -97,23 +96,15 @@ function commandResult(task: TaskView) {
       unsent: task.unsent || undefined,
       error: task.error,
       report: task.report,
-      operatorPaused,
     };
-  return { id, status, operatorPaused };
+  return { id, status };
 }
 
 function taskReport(task: TaskView) {
   const { id, status, report } = task;
-  const operatorPaused = task.operatorPaused || undefined;
-  if (status === "accepted") return { id, status, operatorPaused };
-  if (status === "stopped")
-    return { id, status, report, error: task.error, operatorPaused };
-  return {
-    ...snapshot(task),
-    report,
-    delivered: task.delivered || undefined,
-    operatorPaused,
-  };
+  if (status === "accepted") return { id, status };
+  if (status === "stopped") return { id, status, report, error: task.error };
+  return { ...snapshot(task), report, delivered: task.delivered || undefined };
 }
 
 /** Transcript diagnostics contain only previews, never another full report. */
@@ -124,7 +115,6 @@ function taskDetails(task: TaskView) {
     execution: task.execution,
     sessionFile: task.sessionFile,
     status: task.status,
-    operatorPaused: task.operatorPaused || undefined,
     turns: task.turns,
     toolUses: task.toolUses,
     tokens: task.tokens,
@@ -200,7 +190,6 @@ function batchPreview(
   summary: string,
   report: ReportRef,
   { attention, answers, previous }: ReturnType<typeof previewRows>,
-  held: readonly string[],
 ) {
   type Row = ReturnType<typeof preview>;
   const payload = {
@@ -212,7 +201,6 @@ function batchPreview(
     answers: answers.length ? ([] as Row[]) : undefined,
     previousCount: previous.length || undefined,
     previous: previous.length ? ([] as Row[]) : undefined,
-    operatorPaused: undefined as readonly string[] | undefined,
   };
   let left = ENVELOPE_BYTES - wireBytes(payload);
   const expand: { rows: Row[]; index: number; row: Row; cost: number }[] = [];
@@ -245,13 +233,6 @@ function batchPreview(
   }
 
   cover(attention, payload.attention);
-  if (held.length) {
-    const cost = wireBytes({ operatorPaused: held }) - 1;
-    if (cost <= left) {
-      payload.operatorPaused = held;
-      left -= cost;
-    }
-  }
   cover(answers, payload.answers);
   cover(previous, payload.previous);
   for (const { rows, index, row, cost } of expand) {
@@ -267,26 +248,18 @@ function taskHandoff(
   tasks: readonly TaskView[],
   store: ReportStore,
   label: string,
-  held = heldIds(tasks),
   inspect = false,
 ) {
   const statusCounts = countStatuses(tasks);
   const states = Object.entries(statusCounts).map(
     ([status, count]) => `${count} ${status}`,
   );
-  const summary =
-    [
-      `${tasks.length} ${label}`,
-      states.join(", "),
-      held.length ? `${held.length} held by operator` : undefined,
-    ]
-      .filter(Boolean)
-      .join("; ") + ".";
+  const summary = `${tasks.length} ${label}${states.length ? "; " + states.join(", ") : ""}.`;
   const { content, report } = envelope(text, store, summary, tasks);
   const previews = previewRows(tasks, inspect);
   const { shown } = previews;
   return {
-    content: report ? batchPreview(summary, report, previews, held) : content,
+    content: report ? batchPreview(summary, report, previews) : content,
     details: {
       tasks: shown.map(taskDetails),
       ...(report ? { report } : {}),
@@ -295,10 +268,6 @@ function taskHandoff(
         : {}),
     },
   };
-}
-
-function heldIds(tasks: readonly TaskView[]) {
-  return tasks.filter((task) => task.operatorPaused).map((task) => task.id);
 }
 
 /** A join always shows the whole selection, but delivers only unseen outcomes.
@@ -314,13 +283,11 @@ export function prepareToolResult(
       ? { ...t, response: "", error: undefined, report: undefined }
       : t,
   );
-  const held = heldIds(tasks);
   const payload =
     mode === "wait"
       ? {
           states: shown.map((t) => t.status),
           updates: shown.filter(isUpdate).map((task) => update(task)),
-          operatorPaused: held.length ? held : undefined,
         }
       : Array.isArray(value)
         ? shown.map(taskReport)
@@ -330,7 +297,6 @@ export function prepareToolResult(
     shown,
     store,
     "subagent task results",
-    held,
     mode === "inspect",
   );
   return {
@@ -363,18 +329,15 @@ const row = Type.Object(
     error: Type.Optional(Type.String()),
     unsent: Type.Optional(Type.Number()),
     delivered: Type.Optional(Type.Boolean()),
-    operatorPaused: Type.Optional(Type.Boolean()),
     report: Type.Optional(reportRef),
   },
   closed,
 );
 const rows = Type.Array(row);
-const holds = Type.Optional(Type.Array(Type.String()));
 const wait = Type.Object(
   {
     states: Type.Array(Type.String()),
     updates: rows,
-    operatorPaused: holds,
   },
   closed,
 );
@@ -382,7 +345,6 @@ const overview = Type.Object(
   {
     summary: Type.String(),
     report: reportRef,
-    operatorPaused: holds,
     attentionCount: Type.Optional(Type.Number()),
     attention: Type.Optional(rows),
     answerCount: Type.Optional(Type.Number()),
@@ -405,20 +367,15 @@ export function deliveryText(text: string): string {
   if (Check(rows, value)) return value.map(replyText).join("\n\n");
   if (!Check(wait, value) && !Check(overview, value)) return text;
 
-  const held = value.operatorPaused?.length
-    ? `Held by operator: ${value.operatorPaused.join(", ")}`
-    : undefined;
   const lines =
     "states" in value
       ? [
           `States (in request order): ${value.states.join(", ")}`,
-          held,
           value.updates.length ? "Updates:" : "No new updates.",
           ...value.updates.map(replyText),
         ]
       : [
           value.summary,
-          held,
           value.attentionCount &&
             `New questions and failures: ${value.attentionCount}`,
           ...(value.attention ?? []).map(replyText),
@@ -445,7 +402,6 @@ function replyText(task: Type.Static<typeof row>) {
   return [
     body,
     task.delivered ? "Previously delivered" : "",
-    task.operatorPaused ? `Subagent ${id} is held by the operator.` : "",
     unsent ? `Unsent instructions: ${unsent}` : "",
     report ? reportLink(report) : "",
   ]
@@ -463,7 +419,6 @@ export function replyBatch(tasks: readonly TaskView[], store: ReportStore) {
           replyText({
             ...update(task),
             description: task.description,
-            operatorPaused: task.operatorPaused,
           }),
         )
         .join("\n\n"),
@@ -474,20 +429,20 @@ export function replyBatch(tasks: readonly TaskView[], store: ReportStore) {
   };
 }
 
-export function stoppedNotice(tasks: readonly TaskView[], store: ReportStore) {
-  const labels = tasks.map(
-    (task) =>
-      `${task.id} (${oneLine(task.description)})${task.report ? ` · report: ${task.report.id}` : ""}`,
-  );
+/** Tell the next parent turn exactly which work this user stop interrupted. */
+export function stopNotice(paused: readonly TaskView[], store: ReportStore) {
+  const summary = `The user stopped child execution. ${paused.length} ${paused.length === 1 ? "task" : "tasks"} newly paused. Decide which to resume or redirect based on the next request.`;
   const { content, report } = envelope(
-    `The user stopped: ${labels.join("; ")}`,
+    [
+      summary,
+      ...paused.map(({ id, description }) => `${id}: ${oneLine(description)}`),
+    ].join("\n"),
     store,
-    `The user stopped ${tasks.length} tasks.`,
-    tasks,
+    summary,
   );
   return {
-    customType: "pi-sub:stopped",
-    display: true,
+    customType: "pi-sub:stop",
+    display: false,
     content,
     details: report ? { report } : {},
   };

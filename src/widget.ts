@@ -18,18 +18,18 @@ const tokens = (n: number) =>
         : `${(n / 1_000_000).toFixed(1)}M`;
 // What needs the user first when rows are scarce.
 const urgency = (task: TaskView) =>
-  ["question", "failed", "paused"].indexOf(task.status) + 1 ||
-  (task.operatorPaused ? 3 : 4);
+  ["question", "failed", "paused"].indexOf(task.status) + 1 || 4;
 
 /**
  * Outstanding work: unfinished tasks and outcomes the parent has not been
- * handed. Delivered outcomes fold into a count unless the operator holds them.
+ * handed. Delivered outcomes fold into a count.
  */
 export function renderWidget(
   open: readonly TaskView[],
   width: number,
   theme: Pick<Theme, "fg" | "bold">,
   summary: Summary,
+  parentAborted = false,
 ): string[] {
   width = Math.floor(width);
   const { delivered } = summary;
@@ -60,6 +60,9 @@ export function renderWidget(
         width,
       ),
     );
+  const running = open.some(
+    (task) => task.status === "active" || task.status === "queued",
+  );
   lines.push(
     truncateToWidth(
       theme.fg(
@@ -68,6 +71,7 @@ export function renderWidget(
           "pi-sub",
           ...(delivered ? [`${delivered} delivered`] : []),
           `↑${tokens(summary.inputTokens)} ↓${tokens(summary.outputTokens)}`,
+          ...(parentAborted && running ? ["/sub:stop to pause"] : []),
         ].join(" · "),
       ),
       width,
@@ -82,8 +86,10 @@ export function mountWidget(
     Coordinator,
     "outstanding" | "running" | "summary" | "subscribe"
   >,
-): () => void {
+  parentAborted: () => boolean = () => false,
+): { refresh(): void; unmount(): void } {
   let unmount = () => {};
+  let refresh = () => {};
   ui.setWidget(
     "pi-sub",
     (tui) => {
@@ -100,6 +106,7 @@ export function mountWidget(
       };
       const unsubscribe = coordinator.subscribe(update);
       update();
+      refresh = () => tui.requestRender();
       unmount = () => {
         unsubscribe();
         clearInterval(clock);
@@ -111,6 +118,7 @@ export function mountWidget(
             width,
             ui.theme,
             coordinator.summary(),
+            parentAborted(),
           ),
         invalidate() {},
         dispose: unmount,
@@ -118,8 +126,11 @@ export function mountWidget(
     },
     { placement: "aboveEditor" },
   );
-  return () => {
-    unmount();
-    ui.setWidget("pi-sub", undefined);
+  return {
+    refresh: () => refresh(),
+    unmount: () => {
+      unmount();
+      ui.setWidget("pi-sub", undefined);
+    },
   };
 }

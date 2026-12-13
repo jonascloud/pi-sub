@@ -12,7 +12,9 @@ queued -- admission --> active -- process exit --------------------> outcome
    | pause                | pause + process exit                        +-- message --> queued
    v                      v                                             +-- accept or stop --> removed
  paused <-----------------+
-   +-- explicit continue --> queued
+   +-- continue or message --> queued
+
+active -- redirect + interrupted exit --> queued
 ```
 
 The task owns either a queue position, the active execution, a pause or the current outcome. A settled outcome is a reply, blocking question or failure ([0003](0003-messages-not-child-ui.md)). Only the execution owns a process, draft and termination intent. Retries and automatic compaction remain native execution. Pausing and closing address the exact owned execution.
@@ -23,17 +25,19 @@ Active redirection retains the correction, interrupts the old process, waits for
 
 Aborting the parent stops the parent. Its children are separate work and keep running: an abort is most often the user interjecting, and stopping work as a side effect would have to be undone by someone. A parent abort neither closes admission nor changes any child’s state.
 
-An aborted parent stays stopped. Replies and failures that arrive afterwards wait in the inbox and do not wake it until real interactive or RPC input, or an operator continue. They join that run at its boundaries.
+An aborted parent stays stopped. Replies and failures that arrive while it is idle post into the conversation without waking it, so the user sees them immediately and they precede the next prompt in order. Automatic wake resumes on the next interactive or RPC input.
 
 The control tool takes an explicit selection of task IDs or `all: true`; an omitted target never means all. Resolve the whole selection before changing any task. Pausing requests native SIGTERM shutdown, escalates to SIGKILL on a bounded deadline and awaits exit.
 
-The parent can resume its own pauses by continuing or messaging the task. An operator pause is a hold on the task, not a kind of process exit. Set it before requesting termination; a final saved answer or failure must not clear it. The parent may still observe the task but cannot run or discard it. Only the operator can lift the hold with `/sub:continue` or discard the task with `/sub:stop`. Release restarts interrupted work, not a concluded execution. The global `/sub:pause` holds running, queued and already paused work, aborts the parent and holds replies like an abort does.
+The user has one emergency command, `/sub:stop`. Stop execution, not the sessions. Pause all active and queued tasks as one selection before any process can exit and admit more work. Interrupt the parent so its current plan cannot undo the stop. Wait for parent settlement and worker exit before accepting a new instruction. Report the newly paused IDs and any final outcomes to the next turn without waking the parent.
+
+The parent owns subsequent decisions. One task pause suffices regardless of who initiated it. A message resumes its session with a correction; an explicit continue without pending instructions supplies a generic continuation prompt. This synthetic prompt is never an instruction to replay. New assignments can start immediately. There is no global release that could resume an unrelated task or outrun a correction.
 
 Retaining an outcome requires no acknowledgement or cleanup call. Delivery never removes the task. Queueing a follow-up supersedes the previous reply immediately, even when no execution slot is free. A new execution produces a fresh report ID ([0007](0007-bounded-report-cache.md)). The parent may replace or discard an outcome only on a later turn than delivery ([0003](0003-messages-not-child-ui.md)). Acceptance requires every selected task to have such an outcome.
 
-A parent stop can also cancel active work. If the journal shows a final answer or failure instead of an interruption, keep that task and return its outcome alongside the cancellations. Operator stop is unconditional. Acceptance and completed stops remove live tasks and unlink their journals after final capture; cached reports survive until eviction or runtime teardown. There are no idempotent task receipts.
+A parent stop can also cancel active work. If the journal shows a final answer or failure instead of an interruption, keep that task and return its outcome alongside the cancellations. Acceptance and completed stops remove live tasks and unlink their journals after final capture; cached reports survive until eviction or runtime teardown. There are no idempotent task receipts.
 
-Keep all continuable conversations addressable by ID. Admission, automatic delivery and widget rendering use only the live subset: queued, active or paused work, outstanding deliveries and operator holds. Delivery folds an unheld task out of this set, not out of the session. A follow-up or hold brings it back. Maintain token totals as counts change, rather than replaying dormant sessions. There is no implicit expiry or total journal quota.
+Keep all continuable conversations addressable by ID. Admission, automatic delivery and widget rendering use only the live subset: queued, active or paused work and outstanding deliveries. Delivery folds a task out of this set, not out of the session. A follow-up brings it back. Maintain token totals as counts change, rather than replaying dormant sessions. There is no implicit expiry or total journal quota.
 
 After every execution, read final saved native entries, including late shutdown usage. Replace the task's cumulative usage snapshot; never add successive snapshots of the same journal. If final usage cannot be read, retain the confirmed pre-execution snapshot. Charge the growth of each confirmed snapshot once, independent of acceptance: delivered replies need no acceptance, so tying usage to task removal would leave most work uncharged. Pi exposes parent usage only through tool results, so charged usage waits for the next subagent tool result. Confirmed usage outlives task removal. Shutdown, reload and session replacement terminate owned executions without model-managed collection, then dispose of the report cache and the temporary workspace. Reopening parent history does not restore tasks or artifacts. Already-delivered text remains ordinary conversation history, and project changes are untouched. Hard crashes may leave temporary files; no background collector is introduced.
 

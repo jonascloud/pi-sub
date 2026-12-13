@@ -89,7 +89,7 @@ export function taskRow(
   width: number,
   theme: Pick<Theme, "fg" | "bold">,
 ): string {
-  const { execution, status, operatorPaused } = task;
+  const { execution, status } = task;
   const model =
     typeof execution === "string"
       ? execution.replace(/^[^/]+\//, "").replace(/:[^:]+$/, "")
@@ -98,15 +98,11 @@ export function taskRow(
   const state =
     status === "active" && live
       ? oneLine(task.activity || "thk", 5)
-      : status === "paused" && operatorPaused
-        ? "held"
-        : activity[status];
+      : activity[status];
   const color =
     status === "question" ? "accent" : status === "failed" ? "error" : "muted";
   const detail = live ? oneLine(task.error ?? task.response) : "";
-  // A hold can coexist with a final reply. Don't hide either.
-  const held = operatorPaused && status !== "paused" ? "held · " : "";
-  const title = oneLine(`${taskLabel(task.id)} ${held}${task.description}`);
+  const title = oneLine(`${taskLabel(task.id)} ${task.description}`);
   return truncateToWidth(
     (width >= 38
       ? theme.fg(
@@ -210,7 +206,6 @@ function taskMetadata(task: TaskDetails) {
     [
       status[0].toUpperCase() + status.slice(1),
       taskLabel(task.id),
-      task.operatorPaused && "Held by operator",
       task.description,
     ]
       .filter(Boolean)

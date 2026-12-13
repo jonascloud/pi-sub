@@ -69,13 +69,13 @@ sub_message({ id: a, message: "Use v2." })
 sub_result({ ids: [a, b], wait: true })
 ```
 
-**Wait** returns one state per ID in order and only new outcomes in `updates`. A group normally waits until every child replies or fails. A new failure or blocking question from a selected child returns the group early. Children signal a blocking question by starting their final reply with `NEEDS_INPUT:`. A delivered question remains a `question` until superseded, but does not interrupt another wait. A pause, user steering or the shared `timeout` (default 30 seconds) also releases the wait without stopping work.
+**Wait** returns one state per ID in order and only new outcomes in `updates`. A group normally waits until every child replies or fails. A new failure or blocking question from a selected child returns the group early. Children signal a blocking question by starting their final reply with `NEEDS_INPUT:`. A delivered question remains a `question` until superseded, but does not interrupt another wait. A task pause, user steering or the shared `timeout` (default 30 seconds) also releases the wait.
 
 **Inspect** with `sub_result({ ids: [a, b] })` to see current snapshots, including previously delivered replies. A tool return counts as delivery, just like an automatic message. Neither closes the conversation. Use distinct IDs, including for a single task (`[a]`). Unknown or removed IDs are errors.
 
 **Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must have been delivered before this model turn. A successful finish confirms IDs and acceptance without repeating the replies.
 
-**Follow up** with `sub_message({ id, message })` for new reasoning or changes. Reuse the task that knows the area; include any decisions or changes it has not seen. The parent can redirect queued or active work and resume work it paused. If a reply or failure arrives after the parent planned the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
+**Follow up** with `sub_message({ id, message })` for new reasoning or changes. Reuse the task that knows the area; include any decisions or changes it has not seen. The parent can redirect queued or active work and resume paused work. If a reply or failure arrives after the parent planned the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
 
 If a saved answer wins the race with a correction, the answer stands and the correction is rejected. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
 
@@ -89,21 +89,15 @@ Page with `sub_result({ report: id, offset: 0, limit: 4096 })`. Offsets are zero
 
 Reports survive task removal, not cache eviction or runtime teardown. The parent keeps 16 MiB of UTF-8 payloads in FIFO order. Reads do not refresh entries. Temporary files protect fresh reports through the parent's next turn and hold oversized reports. An expired reference returns “Report no longer available”. Preserve material findings before eviction, session change or reload. See [report lifetime](docs/decisions/0007-bounded-report-cache.md).
 
-## Pause and continue
+## Interrupting work
 
-Aborting the parent, for example with Escape, stops only the parent. Children keep running; their replies wait and do not wake the parent until your next prompt. To stop children, pause them:
+**Escape** interrupts the parent only. Children keep working. Their replies appear in the conversation without waking the parent until your next prompt.
 
-```text
-/sub:pause [task-id]
-/sub:continue [task-id]
-/sub:stop [task-id]
-```
+**`/sub:stop`** interrupts the parent and stops running and queued children in this session. Send the command on its own, without arguments. In RPC, use `prompt("/sub:stop")`.
 
-For these slash commands, omitting the ID means all applicable tasks. The model tool `sub_control` has no implicit target: the whole selection is checked before any task is changed. `/sub:pause` without an ID stops everything: it pauses every child and aborts the parent. In RPC, send `prompt("/sub:pause")`.
+Then talk to the parent as usual. For example: “Let’s review the migration risks before changing any files.” The parent decides which tasks to resume, redirect or discard. A new prompt does not automatically restart the children. You don’t need a second command or any task IDs.
 
-**Only you can release a user pause**, using `/sub:continue`. The parent can inspect the task and read its reports, but cannot resume, replace or remove it. You can still discard it with `/sub:stop`. If an answer or failure arrives during shutdown, releasing the pause leaves that outcome in place without starting another execution. Inspections mark held tasks with `operatorPaused: true`; waits list their IDs in `operatorPaused` when applicable.
-
-Pausing terminates the process (SIGTERM, then SIGKILL) and continuation restarts it on the same session. It does not undo writes or external effects.
+The command stops execution, not the conversation. Interrupted tasks show `pause`. A final reply or failure that arrives during shutdown stands. Previously paused tasks stay paused. The parent can still start new work. Nothing rolls back writes or external effects.
 
 A failed execution leaves its task open. The parent receives the failure like a reply, and a message continues the session, resending instructions that never reached it. Nothing retries on its own. A lost or corrupt journal can prevent continuation.
 
@@ -118,9 +112,9 @@ gpt-6.1-terra cmd    0:05 #1 Audit deployment history
 gpt-6.2-sol   ask    1:08 #2 Verify migration
 ```
 
-The clock shows minutes and seconds, then hours and minutes (`1h08`). `held` means only you can release the task. Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for multiline replies, full task IDs, provider, model, thinking level and usage.
+The clock shows minutes and seconds, then hours and minutes (`1h08`). Grouped results show status counts and up to eight task previews, prioritizing new questions, failures and answers. Expand for multiline replies, full task IDs, provider, model, thinking level and usage.
 
-The widget above the editor shows queued, active and paused work, operator holds and outcomes awaiting delivery. Delivered conversations without a hold fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
+The widget above the editor shows queued, active and paused work and outcomes awaiting delivery. Delivered conversations fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
 
 Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of acceptance. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
 

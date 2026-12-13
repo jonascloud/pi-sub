@@ -46,15 +46,12 @@ export interface TaskView {
   unsent: number;
   /** Its current reply or failure was handed to the parent. */
   delivered: boolean;
-  /** Only the operator can lift this hold, even if an outcome won the race. */
-  operatorPaused?: true;
 }
 export interface Summary {
   delivered: number;
   inputTokens: number;
   outputTokens: number;
 }
-type Actor = "parent" | "operator";
 type Control = "pause" | "continue" | "stop";
 type Intent = "pause" | "redirect";
 type ExitStatus = Outcome["status"] | "queued";
@@ -85,8 +82,7 @@ type Task = {
   session: "new" | "saved" | "lost";
   pending: string[];
   state: { status: "queued" } | Execution | Outcome;
-  stopping?: Actor;
-  operatorPaused?: true;
+  stopping?: true;
   elapsed: number;
   turns: number;
   toolUses: number;
@@ -97,13 +93,11 @@ type Task = {
 };
 
 function afterExit(
-  stopping: Actor | undefined,
+  stopping: boolean | undefined,
   intent: Intent | undefined,
   report: WorkerReport,
 ) {
-  // The operator can discard a task outright. A parent can cancel work,
-  // but cannot discard a final outcome it raced.
-  if (stopping === "operator") return "stopped";
+  // Cancellation cannot discard a final outcome it raced.
   if (report.error) return "failed";
   if (!report.interrupted) return replyKind(report.text);
   if (stopping) return "stopped";
@@ -118,7 +112,7 @@ export class Coordinator {
   private readonly nextId = idSequence("t");
   private readonly tasks = new Map<string, Task>();
   // Delivered conversations stay addressable without participating in
-  // admission, boundary checks or rendering. Operator holds stay visible.
+  // admission, boundary checks or rendering.
   private readonly live = new Set<Task>();
   private turn = Symbol();
   private active = 0;
@@ -202,7 +196,6 @@ export class Coordinator {
       report: outcome?.report && { ...outcome.report },
       unsent: t.pending.length,
       delivered: !!outcome?.delivered,
-      operatorPaused: t.operatorPaused,
     };
   }
   private queue(t: Task) {
@@ -211,10 +204,6 @@ export class Coordinator {
       this.reports.releaseAfterDecision(t.state.report.id);
     t.state = { status: "queued" };
     this.live.add(t);
-  }
-  private fold(t: Task) {
-    if (!t.operatorPaused && "delivered" in t.state && t.state.delivered)
-      this.live.delete(t);
   }
   inbox(): TaskView[] {
     const tasks: TaskView[] = [];
@@ -294,6 +283,7 @@ export class Coordinator {
         const unsubscribe = worker.onEvent((event) =>
           this.event(t, run, event),
         );
+        // Only actual instructions may need replay. A generic resume is not one.
         const input = t.pending.join("\n\n");
         const run: Execution = {
           status: "active",
@@ -302,10 +292,12 @@ export class Coordinator {
           draft: "",
           worker,
           input,
-          done: worker.run(input).then<ExitStatus>((report) => {
-            unsubscribe();
-            return this.ended(t, run, report);
-          }),
+          done: worker
+            .run(input || "Continue the task.")
+            .then<ExitStatus>((report) => {
+              unsubscribe();
+              return this.ended(t, run, report);
+            }),
         };
         t.pending = [];
         t.state = run;
@@ -384,10 +376,14 @@ export class Coordinator {
       this.setTokens(t, report.usage.input, report.usage.output);
     }
     // An interrupted or failed execution sends again what its session never saved.
-    if (!report.inputPersisted && (report.interrupted || report.error))
+    if (
+      run.input &&
+      !report.inputPersisted &&
+      (report.interrupted || report.error)
+    )
       t.pending.unshift(run.input);
     if (this.disposed) return status;
-    // A redirect continues the journal, not a result anyone can inspect.
+    // Requeueing continues the journal; it produces no new outcome.
     if (status === "queued") {
       this.queue(t);
       this.emit();
@@ -410,6 +406,10 @@ export class Coordinator {
         },
         this.reports,
       );
+      // Only settled outcomes await delivery through the inbox; interrupted
+      // and stopped reports still stay readable through the next decision turn.
+      if (!isSettled(status))
+        this.reports.releaseAfterDecision(captured.report.id);
       t.state = {
         status,
         delivered: false,
@@ -444,21 +444,18 @@ export class Coordinator {
     this.admit();
     return status;
   }
-  /** A pause also holds any correction queued while the process winds down. */
-  private async end(t: Task, intent?: Intent) {
+  private async end(t: Task, intent: Intent = "pause") {
     const run = t.state;
     if (run.status !== "active") return;
-    if (run.intent !== "pause") run.intent = intent;
-    await run.worker.stop();
+    if (!run.intent) {
+      run.intent = intent;
+      await run.worker.stop();
+    } else if (intent === "pause") run.intent = intent;
     return run.done;
   }
   /** A tool batch can observe a new outcome, but cannot have reacted to it. */
   private requireDecision(t: Task) {
     if (t.stopping) throw new Error(`Task is stopping: ${t.id}`);
-    if (t.operatorPaused)
-      throw new Error(
-        `User paused ${t.id}. Only the user can release it with /sub:continue.`,
-      );
     const s = t.state;
     if (!("delivered" in s) || !isSettled(s.status)) return;
     if (!s.delivered || s.delivered === this.turn)
@@ -478,6 +475,8 @@ export class Coordinator {
     t.pending.push(text);
     if (t.state.status === "active") {
       const status = await this.end(t, "redirect");
+      if (status === "stopped")
+        throw new Error(`Message not sent: ${id} was stopped.`);
       if (status === "ready" || status === "question")
         throw new Error(
           `Message not sent: ${id} finished before redirection. Review its reply first.`,
@@ -488,65 +487,42 @@ export class Coordinator {
     this.emit();
     this.admit();
   }
-  private applicable(action: Control, operator: boolean) {
+  private applicable(action: Control) {
     if (action === "stop") return [...this.tasks.values()];
-    return [...this.live].filter((t) => {
-      if (t.stopping) return false;
-      if (action === "continue")
-        return t.state.status === "paused" || (operator && t.operatorPaused);
-      return (
-        t.state.status === "active" ||
-        t.state.status === "queued" ||
-        (operator && t.state.status === "paused")
-      );
-    });
+    return [...this.live].filter(
+      ({ state, stopping }) =>
+        !stopping &&
+        (action === "continue"
+          ? state.status === "paused"
+          : state.status === "active" || state.status === "queued"),
+    );
   }
   /** Resolve the whole selection before an action can change any task. */
   async control(
     action: Control,
     target: readonly string[] | "all",
-    by: Actor = "parent",
   ): Promise<TaskView[]> {
-    const operator = by === "operator";
     const tasks =
-      target === "all" ? this.applicable(action, operator) : this.group(target);
+      target === "all" ? this.applicable(action) : this.group(target);
     for (const t of tasks) {
-      if (!operator && action !== "pause") this.requireDecision(t);
-      else if (t.stopping && action !== "stop")
-        throw new Error(`Task is stopping: ${t.id}`);
-      if (
-        action === "continue" &&
-        t.state.status !== "paused" &&
-        !(operator && t.operatorPaused && isSettled(t.state.status))
-      )
+      if (action !== "pause") this.requireDecision(t);
+      else if (t.stopping) throw new Error(`Task is stopping: ${t.id}`);
+      if (action === "continue" && t.state.status !== "paused")
         throw new Error(`Task is not paused: ${t.id}`);
     }
     if (action === "continue") {
-      for (const t of tasks) {
-        delete t.operatorPaused;
-        // Releasing a hold on a completed task is not a request to retry it.
-        if (t.state.status !== "paused") {
-          this.fold(t);
-          continue;
-        }
-        if (!t.pending.length) t.pending.push("Continue the task.");
-        this.queue(t);
-      }
+      for (const t of tasks) this.queue(t);
       this.emit();
       this.admit();
     } else if (action === "pause") {
       const pausing = tasks.map((t) => {
-        if (operator) {
-          t.operatorPaused = true;
-          this.live.add(t);
-        }
         if (t.state.status !== "queued") return this.end(t, "pause");
         t.state = { status: "paused", response: "", delivered: false };
       });
       this.emit(true);
       await Promise.all(pausing);
     } else {
-      for (const t of tasks) t.stopping = by;
+      for (const t of tasks) t.stopping = true;
       await Promise.all(tasks.map((t) => this.end(t)));
       this.remove(tasks.filter((t) => t.stopping));
       return tasks.map((t) =>
@@ -595,7 +571,7 @@ export class Coordinator {
       const task = this.tasks.get(view.id);
       if (!outcome || task?.state !== outcome || !isUpdate(outcome)) continue;
       task.state = { ...outcome, delivered: this.turn };
-      this.fold(task);
+      this.live.delete(task);
       changed = true;
     }
     if (changed) this.emit();
@@ -621,10 +597,7 @@ export class Coordinator {
         else if (
           timedOut ||
           tasks.some(
-            ({ state, operatorPaused }) =>
-              state.status === "paused" ||
-              (operatorPaused && isSettled(state.status)) ||
-              interrupts(state),
+            ({ state }) => state.status === "paused" || interrupts(state),
           ) ||
           tasks.every((t) => isSettled(t.state.status))
         )

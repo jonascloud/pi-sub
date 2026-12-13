@@ -21,12 +21,23 @@ const task = (fields: Partial<TaskView> = {}) =>
     response: "",
     ...fields,
   });
-const render = (tasks: TaskView[], width = 80, delivered = 0) =>
-  renderWidget(tasks, width, theme, {
-    inputTokens: 12345,
-    outputTokens: 678,
-    delivered,
-  });
+const render = (
+  tasks: TaskView[],
+  width = 80,
+  delivered = 0,
+  parentAborted = false,
+) =>
+  renderWidget(
+    tasks,
+    width,
+    theme,
+    {
+      inputTokens: 12345,
+      outputTokens: 678,
+      delivered,
+    },
+    parentAborted,
+  );
 
 test("delivered work is folded away while outstanding replies remain visible", () => {
   const text = render(
@@ -39,11 +50,6 @@ test("delivered work is folded away while outstanding replies remain visible", (
           delivered: true,
         }),
       ),
-      task({
-        status: "paused",
-        description: "operator hold",
-        operatorPaused: true,
-      }),
     ],
     80,
     3,
@@ -51,7 +57,6 @@ test("delivered work is folded away while outstanding replies remain visible", (
   expect(text).toContain("Important answer");
   for (const status of ["queued", "paused", "active"])
     expect(text).toContain(`${status} continuation`);
-  expect(text).toMatch(/held .*operator hold/);
   expect(text).toContain("3 delivered");
 });
 
@@ -153,17 +158,33 @@ test("widget notifications and clock ticks request renders without listing tasks
       return unsubscribe;
     },
   };
-  const unmount = mountWidget(ui, coordinator);
+  let aborted = false;
+  const widget = mountWidget(ui, coordinator, () => aborted);
   requestRender.mockClear();
   vi.advanceTimersByTime(1000);
   expect(requestRender).toHaveBeenCalledTimes(1);
+  aborted = true;
+  widget.refresh();
+  expect(requestRender).toHaveBeenCalledTimes(2);
   coordinator.running = false;
   notify();
   vi.advanceTimersByTime(1000);
-  expect(requestRender).toHaveBeenCalledTimes(2);
+  expect(requestRender).toHaveBeenCalledTimes(3);
   expect(outstanding).not.toHaveBeenCalled();
-  component!.render(80);
+  expect(component!.render(80).at(-1)).toContain("/sub:stop to pause");
   expect(outstanding).toHaveBeenCalledOnce();
-  unmount();
+  expect(render([task()], 80, 0, false).at(-1)).not.toContain("/sub:stop");
+  expect(
+    render(
+      [task({ status: "paused" }), task({ status: "ready" })],
+      80,
+      0,
+      true,
+    ).at(-1),
+  ).not.toContain("/sub:stop");
+  expect(render([task({ status: "queued" })], 80, 0, true).at(-1)).toContain(
+    "/sub:stop to pause",
+  );
+  widget.unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
 });

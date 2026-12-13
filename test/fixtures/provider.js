@@ -17,12 +17,9 @@ const parentGate = () =>
     command: "while [ ! -f parent-release ]; do sleep 0.05; done",
     timeout: 20,
   });
-const messageTask = (id) =>
-  fauxToolCall("sub_message", {
-    id,
-    message: "Check the production schema.",
-  });
-
+const messageTask = (id, message = "Check the production schema.") =>
+  fauxToolCall("sub_message", { id, message });
+const correction = "Return the corrected assignment.";
 async function respond({ messages }, { signal } = {}) {
   const user = messages.findLastIndex((m) => m.role === "user");
   const prompt = contentText(messages[user]?.content ?? "", "");
@@ -63,6 +60,8 @@ async function respond({ messages }, { signal } = {}) {
     ).id;
 
   if (child) {
+    if (prompt.includes(correction))
+      return fauxAssistantMessage("corrected response");
     if (prompt === "integration:question") {
       if (
         !messages.some(
@@ -143,6 +142,8 @@ async function respond({ messages }, { signal } = {}) {
           return call(parentGate(), messageTask(arg));
         case "refine-task":
           return call(messageTask(arg ?? taskId()));
+        case "correct-task":
+          return call(messageTask(arg, correction));
         case "failure":
           return call(task("integration:large-error"));
         case "start-model":
@@ -176,6 +177,21 @@ async function respond({ messages }, { signal } = {}) {
 }
 
 export default function (pi) {
+  if (!child && process.env.WORKER_TEST_DELAY_ABORT) {
+    // Keep the aborted wait in flight until the next prompt enters Pi.
+    const correction = Promise.withResolvers();
+    pi.on("tool_result", async (event) => {
+      if (event.toolName !== "sub_result") return;
+      writeFileSync("abort-in-flight", "");
+      await correction.promise;
+    });
+    pi.on("input", (event) => {
+      if (event.text.startsWith("integration:correct-task:"))
+        correction.resolve();
+    });
+  }
+  if (child && process.env.WORKER_TEST_CHILD_STARTS)
+    appendFileSync(process.env.WORKER_TEST_CHILD_STARTS, process.pid + "\n");
   const faux = createFauxCore({
     provider: "worker-test",
     models: (process.env.WORKER_TEST_MODEL_TRACE

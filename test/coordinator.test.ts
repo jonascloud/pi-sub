@@ -128,9 +128,7 @@ describe("parent decisions", () => {
       start,
     );
     const stopping = c.control("stop", ids);
-    await expect(c.control("pause", [ids[0]], "operator")).rejects.toThrow(
-      "stopping",
-    );
+    await expect(c.control("pause", [ids[0]])).rejects.toThrow("stopping");
     workers[0].close({ interrupted: true });
     workers[1].close({ text: "NEEDS_INPUT: Which API?" });
     workers[2].close({ error: "failed" });
@@ -148,8 +146,8 @@ describe("parent decisions", () => {
     expect(c.inbox()).toEqual([]);
     c.beginTurn();
     await c.message(ids[1], "answer");
-    const discard = c.control("stop", "all", "operator");
-    workers[4].close();
+    const discard = c.control("stop", "all");
+    workers[4].close({ interrupted: true });
     expect((await discard).map((t) => t.status)).toEqual([
       "stopped",
       "stopped",
@@ -176,51 +174,72 @@ describe("parent decisions", () => {
 });
 
 describe("pausing and redirecting", () => {
-  it.each([{ error: "late failure" }, { text: "NEEDS_INPUT: Scope?" }])(
-    "a user hold survives %o during shutdown; release is not a retry",
-    async (report) => {
-      const { c, workers, start } = setup();
-      const id = start();
-      const pausing = c.control("pause", [id], "operator");
-      await expect(c.message(id, "during shutdown")).rejects.toThrow(
-        "/sub:continue",
-      );
-      workers[0]!.close(report);
-      await pausing;
-      receive(c);
-      expect(c.get(id)).toMatchObject({
-        response: report.text ?? "answer",
-        error: report.error,
-        operatorPaused: true,
-        delivered: true,
-      });
-      await expect(c.message(id, "retry")).rejects.toThrow("/sub:continue");
-      await expect(c.control("stop", "all")).rejects.toThrow("/sub:continue");
-      expect(() => c.acceptMany([id])).toThrow("/sub:continue");
-      await c.control("continue", "all", "operator");
-      expect(c.get(id).operatorPaused).toBeUndefined();
-      expect(workers).toHaveLength(1);
-      await c.message(id, "ok");
-      expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("ok");
-      workers[1]!.close();
-      await c.dispose();
-    },
-  );
-
-  it("checks holds before resuming any task and lets the user take over existing pauses", async () => {
+  it("does not replay a synthetic resume alongside a subsequent correction", async () => {
     const { c, workers, start } = setup();
-    const a = start(),
-      b = start();
-    const pause = c.control("pause", "all");
-    for (const worker of workers) worker.close({ interrupted: true });
-    await pause;
-    await c.control("pause", [b], "operator");
-    await expect(c.control("continue", "all")).rejects.toThrow("/sub:continue");
-    expect(c.get(a).status).toBe("paused");
-    await c.control("pause", "all", "operator");
-    await expect(c.message(a, "again")).rejects.toThrow("/sub:continue");
-    await c.control("stop", "all", "operator");
-    expect(workers).toHaveLength(2);
+    const id = start();
+    const pause = async (inputPersisted: boolean) => {
+      const pausing = c.control("pause", "all");
+      workers.at(-1)!.close({ interrupted: true, inputPersisted });
+      await pausing;
+    };
+    await pause(true);
+    await c.control("continue", [id]);
+    expect(workers[1].run).toHaveBeenCalledExactlyOnceWith(
+      "Continue the task.",
+    );
+    await pause(false);
+    expect(c.get(id).unsent).toBe(0);
+    await c.message(id, "New plan");
+    expect(workers[2].run).toHaveBeenCalledExactlyOnceWith("New plan");
+    workers[2].close();
+    await c.dispose();
+  });
+
+  it("a discarded task cannot acknowledge a concurrent correction", async () => {
+    const { c, workers, start } = setup();
+    const id = start();
+    const message = expect(c.message(id, "correction")).rejects.toThrow(
+      "Message not sent",
+    );
+    const discard = c.control("stop", [id]);
+    workers[0].close({ interrupted: true });
+    await Promise.all([message, discard]);
+    expect(workers).toHaveLength(1);
+    await c.dispose();
+  });
+
+  it("pausing all preserves winning outcomes and resends only unsaved instructions", async () => {
+    const { c, workers, start } = setup();
+    const ids = ["reply", "question", "failure", "unsaved"].map(start);
+    const pausing = c.control("pause", "all");
+    workers[0].close();
+    workers[1].close({ text: "NEEDS_INPUT: Which API?" });
+    workers[2].close({ error: "late failure" });
+    workers[3].close({
+      interrupted: true,
+      inputPersisted: false,
+      saved: false,
+    });
+    expect((await pausing).map((t) => t.status)).toEqual([
+      "ready",
+      "question",
+      "failed",
+      "paused",
+    ]);
+    expect(c.inbox().map((t) => t.status)).toEqual([
+      "ready",
+      "question",
+      "failed",
+    ]);
+    await expect(c.message(ids[1], "stale")).rejects.toThrow(/undelivered/);
+    receive(c);
+    expect(c.outstanding().map((t) => t.id)).toEqual([ids[3]]);
+    await c.message(ids[3], "read only");
+    expect(workers).toHaveLength(5);
+    expect(workers[4].run).toHaveBeenCalledExactlyOnceWith(
+      "unsaved\n\nread only",
+    );
+    workers[4].close();
     await c.dispose();
   });
 
@@ -396,9 +415,15 @@ it("keeps first-delivery evidence through the next decision despite concurrent w
   const count = 20;
   const { c, workers, start } = setup();
   try {
+    // An interrupted execution has no inbox delivery, yet its report must follow
+    // the same one-turn schedule without staying pinned until teardown.
+    start();
+    const pausing = c.control("pause", "all");
+    workers[0].close({ interrupted: true, text: "partial draft" });
+    const [paused] = await pausing;
     const ids = Array.from({ length: count }, () => start());
     for (const [i, id] of ids.entries()) {
-      workers[i].close({
+      workers[i + 1].close({
         text: "x".repeat(i === 0 ? 1500 : 2500) + i,
         error: i === 1 ? "failed" : undefined,
       });
@@ -406,12 +431,12 @@ it("keeps first-delivery evidence through the next decision despite concurrent w
     }
     const tasks = c.getMany(ids);
     const store = c.reports;
-    store.put(
-      "f".repeat(
-        REPORT_CACHE_BYTES - tasks.reduce((n, t) => n + t.report!.bytes, 0),
-      ),
+    const retained = [paused, ...tasks].reduce(
+      (n, t) => n + t.report!.bytes,
+      0,
     );
-    store.put("z"); // FIFO displaces the oldest report before anything has been delivered.
+    store.put("f".repeat(REPORT_CACHE_BYTES - retained));
+    store.put("z".repeat(paused.report!.bytes + 1)); // FIFO displaces paused and oldest settled reports.
     const { result, handoff } = prepareToolResult(tasks, store, "wait");
     c.markDelivered(handoff);
     store.put("another worker finished");
@@ -425,6 +450,7 @@ it("keeps first-delivery evidence through the next decision despite concurrent w
     } = JSON.parse(result.content[0]!.text);
     expect(attention[0].report.id).toBe(tasks[1]!.report!.id);
     expect(answers[0].report.id).toBe(tasks[0]!.report!.id);
+    expect(store.read(paused.report!.id).text).toContain("partial draft");
     expect(store.read(answers[0].report.id).text).toContain("x".repeat(1500));
     expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
     expect(store.read(batch.id).text).toContain(tasks[1]!.report!.id);
@@ -437,7 +463,12 @@ it("keeps first-delivery evidence through the next decision despite concurrent w
     c.beginTurn();
     expect(store.read(batch.id, 4096).text).not.toBe(""); // Paging alone does not evict.
     store.put("z");
-    for (const id of [batch.id, answers[0].report.id, attention[0].report.id])
+    for (const id of [
+      paused.report!.id,
+      batch.id,
+      answers[0].report.id,
+      attention[0].report.id,
+    ])
       expect(() => store.read(id)).toThrow(/no longer available/);
   } finally {
     await c.dispose();
@@ -460,7 +491,7 @@ it("notifies only on visible activity changes, not repeated stream deltas", asyn
   await c.dispose();
 });
 
-it("folds delivered sessions out of live work until a message or an operator hold", async () => {
+it("folds delivered sessions out of live work until a follow-up", async () => {
   const { c, workers, start } = setup();
   const ids = Array.from({ length: 100 }, () => start());
   for (const [i, id] of ids.entries()) {
@@ -476,15 +507,10 @@ it("folds delivered sessions out of live work until a message or an operator hol
     outputTokens: 200,
   });
   const [a, b] = ids;
-  await c.control("pause", [a], "operator");
   await c.message(b, "follow up");
-  expect(c.outstanding()).toMatchObject([
-    { id: a, operatorPaused: true },
-    { id: b, status: "active" },
-  ]);
+  expect(c.outstanding()).toMatchObject([{ id: b, status: "active" }]);
   expect(c.inbox()).toEqual([]);
-  expect(c.summary().delivered).toBe(98);
-  await c.control("continue", "all", "operator");
+  expect(c.summary().delivered).toBe(99);
   workers.at(-1)!.close({ usage: usage(4, 5) });
   await c.wait([b]);
   receive(c);

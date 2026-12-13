@@ -5,6 +5,7 @@ import {
   defineTool,
   type AgentBeforeSettleEvent,
   type ExtensionAPI,
+  type ExtensionCommandContext,
   type ExtensionContext,
   type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -16,7 +17,7 @@ import {
   readReport,
   replyBatch,
   sanitize,
-  stoppedNotice,
+  stopNotice,
   prepareToolResult,
 } from "./src/reports.ts";
 import { REPORT_READ_BYTES } from "./src/report-store.ts";
@@ -31,7 +32,7 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 /** One stable instruction section; replies carry observations, not a manual. */
 const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Preserve quality first. Delegate to keep bulky working context out of this conversation or reduce total inference cost, including verification and rework. Use direct tools for cheap checks. Choose an approved model suited to the judgment required: ask for exact evidence when extraction suffices, stronger reasoning for ambiguous decisions. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
 Work independently, then wait together on the IDs you need. Replies arrive automatically. Integrate supported findings; check gaps, conflicts and high-impact assumptions rather than repeating the investigation. Use sub_message on the same ID for related questions or changes: the child resumes its own Pi session. Resolve blockers before waiting again. Take over after a repeated failure.
-Interrupting you leaves children running. Only the user can release a /sub:pause. Keep material conclusions here before session changes. No acknowledgement or cleanup call is required.`;
+Escape leaves children running. /sub:stop pauses them. Resume selected tasks with sub_control or send corrections directly with sub_message. Keep material conclusions here before session changes. No acknowledgement or cleanup call is required.`;
 
 const reason = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -41,13 +42,19 @@ export default function piSub(pi: ExtensionAPI): void {
   if (process.env.PI_SUB_CHILD === "1") return;
   pi.registerMessageRenderer("pi-sub:response", renderReplies);
   let context: ExtensionContext | undefined;
-  let unmount: (() => void) | undefined;
+  let widget: ReturnType<typeof mountWidget> | undefined;
   let closed = false;
   /** Child sessions are working data of this parent runtime, not an archive. */
   let sessions: string | undefined;
   // Aborting the parent stops the parent, not its children. Their replies
   // then wait for the user instead of waking what was just stopped.
-  let held = false;
+  let suppressWake = false;
+  let stopping: Promise<void> | undefined;
+  const setSuppressWake = (value: boolean) => {
+    if (suppressWake === value) return;
+    suppressWake = value;
+    widget?.refresh();
+  };
   let dialogOpen = false;
   let idleDelivery: ReturnType<typeof setImmediate> | undefined;
   // Steering messages reach the parent only after its current tool calls, so
@@ -83,17 +90,20 @@ export default function piSub(pi: ExtensionAPI): void {
     hand(replyBatch(tasks, coordinator.reports));
     coordinator.markDelivered(tasks);
   };
-  /** An idle parent is woken once per event-loop turn, however many replies arrived in it. */
+  const sendReplies = (triggerTurn: boolean) => {
+    try {
+      deliver((batch) => pi.sendMessage(batch, { triggerTurn }));
+    } catch (error) {
+      notify(`Could not deliver subagent replies: ${reason(error)}`, "error");
+    }
+  };
+  /** An idle parent receives replies once per event-loop turn; after an abort they post silently. */
   const scheduleReplies = () => {
-    if (idleDelivery || held || closed) return;
+    if (idleDelivery || stopping || closed) return;
     idleDelivery = setImmediate(() => {
       idleDelivery = undefined;
-      if (!context?.isIdle() || dialogOpen || held || closed) return;
-      try {
-        deliver((batch) => pi.sendMessage(batch, { triggerTurn: true }));
-      } catch (error) {
-        notify(`Could not deliver subagent replies: ${reason(error)}`, "error");
-      }
+      if (!context?.isIdle() || dialogOpen || stopping || closed) return;
+      sendReplies(!suppressWake);
     });
   };
   const coordinator = new Coordinator({ onSettled: scheduleReplies });
@@ -137,21 +147,26 @@ export default function piSub(pi: ExtensionAPI): void {
       throw error;
     } finally {
       waits.delete(yielded);
+      yieldToSteering();
     }
   };
 
   pi.on("session_start", (_event, ctx) => {
     context = ctx;
     if (ctx.mode === "tui") {
-      unmount?.();
-      unmount = mountWidget(ctx.ui, coordinator);
+      widget?.unmount();
+      widget = mountWidget(
+        ctx.ui,
+        coordinator,
+        () => suppressWake && !stopping,
+      );
     }
   });
   pi.on("session_shutdown", async () => {
     closed = true;
     if (idleDelivery) clearImmediate(idleDelivery);
     clearInterval(steerWatch);
-    unmount?.();
+    widget?.unmount();
     await coordinator.dispose();
     if (sessions) rmSync(sessions, { recursive: true, force: true });
   });
@@ -164,21 +179,39 @@ export default function piSub(pi: ExtensionAPI): void {
       section += `\n\nCannot start new subagents: ${reason(error)}`;
     }
     event.systemPromptOptions.sections.pi_sub = section;
+    if (event.messageType === "user" && !dialogOpen && !stopping)
+      sendReplies(false);
   });
-  pi.on("input", (event) => {
+  const invalidStop = () =>
+    notify(
+      "No action taken. Send /sub:stop on its own to interrupt all subagents.",
+      "error",
+    );
+  pi.on("input", async (event) => {
     if (event.source !== "interactive" && event.source !== "rpc") return;
-    held = false;
-    if (event.streamingBehavior !== "steer") return;
+    // Pi sends unknown and multi-line slash commands to the model as prompts.
+    if (/^\/sub:(?:stop|pause|continue)(?:\s|$)/.test(event.text.trimStart())) {
+      invalidStop();
+      return { action: "handled" as const };
+    }
+    // Never steer a correction into the run we are aborting.
+    if (stopping) await stopping;
+    setSuppressWake(false);
+    if (context?.isIdle() || event.streamingBehavior !== "steer") return;
     steers++;
     setImmediate(yieldToSteering);
   });
   pi.on("message_start", (event) => {
-    if (event.message.role === "user" && steers) steers--;
+    if (event.message.role === "user" && steers) {
+      steers--;
+      if (!steers) yieldToSteering();
+    }
   });
   pi.on("agent_settled", (event) => {
     steers = 0;
-    if (event.aborted) held = true;
-    else scheduleReplies(); // Replies that arrived after the last boundary.
+    yieldToSteering();
+    if (event.aborted) setSuppressWake(true);
+    scheduleReplies();
   });
   pi.on("ui_prompt_start", () => {
     dialogOpen = true;
@@ -192,7 +225,12 @@ export default function piSub(pi: ExtensionAPI): void {
     event: TurnEndEvent | AgentBeforeSettleEvent,
     ctx: ExtensionContext,
   ) => {
-    if (event.outcome !== "completed" || ctx.signal?.aborted || dialogOpen)
+    if (
+      event.outcome !== "completed" ||
+      ctx.signal?.aborted ||
+      dialogOpen ||
+      stopping
+    )
       return;
     let entries: TurnEndEvent["entries"] | undefined;
     deliver((batch) => {
@@ -215,63 +253,49 @@ export default function piSub(pi: ExtensionAPI): void {
       "Choose the default model and approve alternatives for new subagent tasks.",
     handler: configureModels,
   });
-  pi.registerCommand("sub:pause", {
-    description: "Pause one subagent by ID, or all of them and the parent.",
-    handler: async (args, ctx) => {
-      const id = args.trim();
+  async function stopAll(ctx: ExtensionCommandContext) {
+    setSuppressWake(true);
+    let tasks: TaskView[];
+    try {
+      // Pause the entire selection before any exit can free a slot.
+      const pausing = coordinator.control("pause", "all");
+      ctx.abort();
+      [tasks] = await Promise.all([pausing, ctx.waitForIdle()]);
+    } catch (error) {
+      notify(`Could not stop subagents: ${reason(error)}`, "error");
+      return;
+    }
+    if (closed) return;
+    const paused = tasks.filter((task) => task.status === "paused");
+    if (paused.length) {
       try {
-        if (id) {
-          await coordinator.control("pause", [id], "operator");
-          return;
-        }
-        // The one command that stops everything: children, then the parent.
-        held = true;
-        const pausing = coordinator.control("pause", "all", "operator");
-        ctx.abort();
-        await pausing;
-      } catch (error) {
-        notify(reason(error), "error");
-      }
-    },
-  });
-  pi.registerCommand("sub:continue", {
-    description:
-      "Release a pause by ID or all pauses. Completed tasks stay idle.",
-    handler: async (args) => {
-      const id = args.trim();
-      held = false;
-      try {
-        const resumed = await coordinator.control(
-          "continue",
-          id ? [id] : "all",
-          "operator",
-        );
-        if (!resumed.length) notify("No paused tasks.");
-      } catch (error) {
-        notify(reason(error), "error");
-      }
-      scheduleReplies();
-    },
-  });
-  pi.registerCommand("sub:stop", {
-    description: "Stop one subagent by ID, or all of them.",
-    handler: async (args) => {
-      const id = args.trim();
-      try {
-        const stopped = await coordinator.control(
-          "stop",
-          id ? [id] : "all",
-          "operator",
-        );
-        if (!stopped.length) return notify("No tasks to stop.");
-        // The parent learns it without a turn of its own.
-        pi.sendMessage(stoppedNotice(stopped, coordinator.reports), {
+        pi.sendMessage(stopNotice(paused, coordinator.reports), {
           triggerTurn: false,
         });
-        coordinator.markDelivered(stopped);
       } catch (error) {
-        notify(reason(error), "error");
+        notify(`Could not record stop notice: ${reason(error)}`, "error");
       }
+    }
+    // Saved outcomes that won the race belong in the next decision too.
+    sendReplies(false);
+    notify(
+      paused.length
+        ? `Stopped ${paused.length} subagent${paused.length === 1 ? "" : "s"}. Sessions preserved.`
+        : tasks.length
+          ? `${tasks.length === 1 ? "Subagent" : "Running subagents"} finished before stopping.`
+          : "No running or queued subagents.",
+    );
+  }
+
+  pi.registerCommand("sub:stop", {
+    description:
+      "Interrupt the parent and stop all subagents without losing their sessions.",
+    handler: async (args, ctx) => {
+      if (args.trim()) return invalidStop();
+      stopping ??= stopAll(ctx).finally(() => {
+        stopping = undefined;
+      });
+      await stopping;
     },
   });
 
