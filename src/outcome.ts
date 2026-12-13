@@ -11,7 +11,7 @@ export function isSettled(status: string): status is OutcomeKind {
   return status === "ready" || status === "question" || status === "failed";
 }
 
-type Delivery = { status: string; delivered?: boolean };
+type Delivery = { status: string; delivered?: boolean | symbol };
 
 export function isUpdate(task: Delivery): boolean {
   return isSettled(task.status) && task.delivered === false;

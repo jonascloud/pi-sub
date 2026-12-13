@@ -60,6 +60,8 @@ test.each(["missing", "empty", "truncated"])(
       const contents = damage === "empty" ? "" : '{"type":"session"';
       if (damage === "missing") await rm(first.sessionFile);
       else await writeFile(first.sessionFile, contents);
+      coordinator.markDelivered(coordinator.inbox());
+      coordinator.beginTurn();
       await coordinator.message(
         id,
         "Continue without losing the original instruction.",
@@ -67,6 +69,8 @@ test.each(["missing", "empty", "truncated"])(
       expect(await coordinator.wait([id], undefined, 15000)).toMatchObject([
         { status: "failed", tokens: first.tokens, unsent: 1 },
       ]);
+      coordinator.markDelivered(coordinator.inbox());
+      coordinator.beginTurn();
       await expect(coordinator.message(id, "Again.")).rejects.toThrow(
         "session is lost",
       );
@@ -105,6 +109,8 @@ test("a crashed native child continues on its session once its failure is answer
 
     // A partial final write does not invalidate an intact session header or earlier entries.
     await appendFile(failed.sessionFile, '{"type":"message"');
+    coordinator.markDelivered(coordinator.inbox());
+    coordinator.beginTurn();
     await coordinator.message(id, "Continue.");
     expect(await coordinator.wait([id], undefined, 15000)).toMatchObject([
       {

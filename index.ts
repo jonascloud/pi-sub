@@ -31,7 +31,7 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 /** One stable instruction section; replies carry observations, not a manual. */
 const guidance = `Delegate bounded work that can proceed independently and is worth the cost of briefing and integration. Give the goal, scope, constraints, success criteria and decisive context. Prefer paths to copied content. Children share files and native instructions, not your conversation or UI. Give overlapping edits to one writer.
 While children run, do useful work that does not depend on their results. When your next decision needs outstanding replies, wait on those task IDs. Replies arrive automatically. Address new failures or blocking questions before waiting again. Finish is optional and separate; use it only to give up further contact. Read only needed report pages; preserve material findings before eviction or session change. A message continues a failed task with unsent input unless its session is lost. Do not repeat a retry that failed the same way.
-Interrupting you leaves children running. Do not resume children the user paused without their direction. Use reports internally; surface only material results, blockers or user decisions. No acknowledgement is needed.`;
+Interrupting you leaves children running. Only the user can release a /sub:pause. Use reports internally; surface only material results, blockers or user decisions. No acknowledgement is needed.`;
 
 const reason = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -205,6 +205,8 @@ export default function piSub(pi: ExtensionAPI): void {
     // another turn on top of it.
     return entries ? { entries, continue: true } : undefined;
   };
+  // All tool calls in one assistant response share a single decision.
+  pi.on("turn_start", () => coordinator.beginTurn());
   pi.on("turn_end", deliverAtBoundary);
   pi.on("agent_before_settle", deliverAtBoundary);
 
@@ -221,12 +223,12 @@ export default function piSub(pi: ExtensionAPI): void {
       const id = args.trim();
       try {
         if (id) {
-          await coordinator.control("pause", [id]);
+          await coordinator.control("pause", [id], "operator");
           return;
         }
         // The one command that stops everything: children, then the parent.
         held = true;
-        const pausing = coordinator.control("pause", "all");
+        const pausing = coordinator.control("pause", "all", "operator");
         ctx.abort();
         await pausing;
       } catch (error) {
@@ -235,7 +237,8 @@ export default function piSub(pi: ExtensionAPI): void {
     },
   });
   pi.registerCommand("sub:continue", {
-    description: "Continue one paused subagent by ID, or all of them.",
+    description:
+      "Release a pause by ID or all pauses. Completed tasks stay idle.",
     handler: async (args) => {
       const id = args.trim();
       held = false;
@@ -243,6 +246,7 @@ export default function piSub(pi: ExtensionAPI): void {
         const resumed = await coordinator.control(
           "continue",
           id ? [id] : "all",
+          "operator",
         );
         if (!resumed.length) notify("No paused tasks.");
       } catch (error) {
@@ -256,7 +260,11 @@ export default function piSub(pi: ExtensionAPI): void {
     handler: async (args) => {
       const id = args.trim();
       try {
-        const stopped = await coordinator.control("stop", id ? [id] : "all");
+        const stopped = await coordinator.control(
+          "stop",
+          id ? [id] : "all",
+          "operator",
+        );
         if (!stopped.length) return notify("No tasks to stop.");
         // The parent learns it without a turn of its own.
         pi.sendMessage(stoppedNotice(stopped, coordinator.reports), {
@@ -322,7 +330,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Send a follow-up to the same task. Replaces the active run or continues a paused or failed one.",
+        "Redirect active work or follow up on a task. New outcomes require a later turn.",
       parameters: Type.Object(
         { id: Type.String(), message: Type.String({ minLength: 1 }) },
         { additionalProperties: false },
@@ -346,7 +354,7 @@ export default function piSub(pi: ExtensionAPI): void {
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Inspect tasks, or page a report. wait returns states in ID order and only new updates; it joins the group or returns early on a new question, failure, pause, timeout or steering. Separately, finish closes the whole group only after delivery.",
+        "Inspect tasks, or page a report. wait returns states in ID order and only new updates; it joins the group or returns early on a new question, failure, pause, timeout or steering. Optional finish closes the whole group only on a later turn after delivery.",
       parameters: Type.Object(
         {
           ids: Type.Optional(taskIds),

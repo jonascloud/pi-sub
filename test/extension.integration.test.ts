@@ -74,6 +74,21 @@ async function host({
   await client.start();
   const ask = (scenario: string) =>
     client.promptAndWait(`integration:${scenario}`, undefined, 15000);
+  const askAtTool = async (
+    scenario: string,
+    name: string,
+    unblock: () => Promise<void>,
+  ) => {
+    const started = nextToolCall(client, name);
+    const settled = ask(scenario);
+    try {
+      await Promise.race([started, settled]);
+      await unblock();
+    } finally {
+      await settled;
+    }
+    return settled;
+  };
   const lastTool = async (name: string) => {
     const m = (await client.getMessages()).findLast(
       (m) => m.role === "toolResult" && m.toolName === name,
@@ -110,6 +125,7 @@ async function host({
     marker,
     release: () => writeFile(gate, ""),
     ask,
+    askAtTool,
     lastTool,
     toolJson,
     result: () => toolJson("sub_result"),
@@ -118,11 +134,9 @@ async function host({
       return (await toolJson("sub_task")) as { id: string; status: string };
     },
     waitWithRelease: async (ids: string[], file: string) => {
-      const waiting = nextResultCall(client);
-      const joining = ask(`wait:${ids.join(",")}`);
-      await Promise.race([waiting, joining]);
-      await writeFile(join(cwd, file), "");
-      await joining;
+      await askAtTool(`wait:${ids.join(",")}`, "sub_result", () =>
+        writeFile(join(cwd, file), ""),
+      );
       return toolJson("sub_result");
     },
     journal,
@@ -145,10 +159,10 @@ function nextEvent(
   });
 }
 
-function nextResultCall(client: RpcClient) {
+function nextToolCall(client: RpcClient, name: string) {
   return nextEvent(
     client,
-    (e) => e.type === "tool_execution_start" && e.toolName === "sub_result",
+    (e) => e.type === "tool_execution_start" && e.toolName === name,
   );
 }
 
@@ -197,13 +211,20 @@ test("changing the subagent model affects only new tasks, not the parent or a co
   await h.ask(`refine-task:${first.id}`);
   expect(await h.toolJson("sub_message")).toMatchObject({ id: first.id });
   await h.ask(`wait:${first.id}`);
+  const originalTokens = await assistantTokens(original);
+  expect(originalTokens).toBeGreaterThan(0);
   await h.ask(`finish:${first.id}`);
   expect(await h.result()).toEqual([{ id: first.id, status: "accepted" }]);
+  await expect(access(original)).rejects.toMatchObject({ code: "ENOENT" });
   const fresh = await h.start();
   expect(fresh.id).not.toBe(first.id);
   await h.ask(`wait:${fresh.id}`);
+  const freshJournal = await h.journal();
+  const freshTokens = await assistantTokens(freshJournal);
+  expect(freshTokens).toBeGreaterThan(0);
   await h.ask(`finish:${fresh.id}`);
   expect(await h.result()).toEqual([{ id: fresh.id, status: "accepted" }]);
+  await expect(access(freshJournal)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await h.client.getState()).toMatchObject({
     model: { id: "fake" },
     thinkingLevel: "off",
@@ -216,14 +237,11 @@ test("changing the subagent model affects only new tasks, not the parent or a co
     "worker-test/other:high",
   ]);
   // Count actual journal usage once across two tasks and a continuation.
-  const childTokens =
-    (await assistantTokens(original)) +
-    (await assistantTokens(await h.journal()));
+  const childTokens = originalTokens + freshTokens;
   const parentTokens = (await h.client.getMessages()).reduce(
     (sum, m) => sum + (m.role === "assistant" ? m.usage.totalTokens : 0),
     0,
   );
-  expect(childTokens).toBeGreaterThan(0);
   expect((await h.client.getSessionStats()).tokens.total).toBe(
     parentTokens + childTokens,
   );
@@ -286,6 +304,95 @@ test("a new question interrupts a join but does not interrupt or repeat on later
     { id: asking, status: "accepted" },
   ]);
 }, 30000);
+
+test("finish cannot consume a question delivered by a wait in the same assistant message", async () => {
+  const h = await host();
+  const { id } = await h.start("question");
+  const events = await h.askAtTool(`wait-then-finish:${id}`, "sub_result", () =>
+    writeFile(join(h.cwd, "release-question"), ""),
+  );
+  const results = events.filter((e) => e.type === "tool_execution_end");
+  expect(
+    results.map(({ toolName, isError }) => ({ toolName, isError })),
+  ).toEqual([
+    { toolName: "sub_result", isError: false },
+    { toolName: "sub_result", isError: true },
+  ]);
+  expect(JSON.parse(results[0]!.result.content[0].text)).toEqual({
+    states: ["question"],
+    updates: [{ id, response: "NEEDS_INPUT: Which API?" }],
+  });
+  expect(await h.replies()).toHaveLength(0);
+
+  await h.ask(`refine-task:${id}`);
+  expect(await h.toolJson("sub_message")).toMatchObject({ id });
+  await h.ask(`wait:${id}`);
+  expect(await h.result()).toMatchObject({ states: ["ready"] });
+  await h.ask(`finish:${id}`);
+  expect(await h.result()).toEqual([{ id, status: "accepted" }]);
+}, 30000);
+
+test.each([
+  {
+    scenario: "question",
+    status: "question",
+    release: "release-question",
+    evidence: { preview: "NEEDS_INPUT: Which API?" },
+  },
+  {
+    scenario: "failure",
+    status: "failed",
+    release: "release-failure",
+    evidence: { error: expect.stringContaining("failure evidence") },
+  },
+])(
+  "a preplanned message cannot replace a fresh $status outcome before its boundary delivery",
+  async ({ scenario, status, release, evidence }) => {
+    const h = await host();
+    const { id } = await h.start(scenario);
+    const child = await h.pid();
+    const events = await h.askAtTool(
+      `delayed-message:${id}`,
+      "bash",
+      async () => {
+        try {
+          await writeFile(join(h.cwd, release), "");
+          await vi.waitFor(
+            () => expect(() => process.kill(child, 0)).toThrow(),
+            10000,
+          );
+        } finally {
+          await writeFile(join(h.cwd, "parent-release"), "");
+        }
+      },
+    );
+    const rejected = events.findIndex(
+      (e) =>
+        e.type === "tool_execution_end" &&
+        e.toolName === "sub_message" &&
+        e.isError,
+    );
+    const delivered = events.findIndex(
+      (e) =>
+        e.type === "entry_appended" &&
+        e.entry.type === "custom_message" &&
+        e.entry.customType === "pi-sub:response",
+    );
+    expect(rejected).toBeGreaterThanOrEqual(0);
+    expect(delivered).toBeGreaterThan(rejected);
+    expect(events.slice(delivered + 1)).toContainEqual(
+      expect.objectContaining({
+        type: "message_start",
+        message: expect.objectContaining({ role: "assistant" }),
+      }),
+    );
+    expect(await h.replies()).toMatchObject([
+      { details: { tasks: [{ id, status, ...evidence }] } },
+    ]);
+    expect(await readFile(h.marker, "utf8")).toBe(`${child}\n`);
+  },
+  30000,
+);
 
 test("a new failure interrupts a join; explicit finish is atomic and retains the report until session replacement", async () => {
   const h = await host();
@@ -428,7 +535,7 @@ test("concurrent replies arrive once in the parent's already scheduled turn", as
 
 test("steering releases a waiting parent; its child still delivers its reply once", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const waiting = nextResultCall(h.client);
+  const waiting = nextToolCall(h.client, "sub_result");
   await h.client.prompt("integration:read-via-wait");
   await waiting;
   const idle = h.client.waitForIdle(8000);
@@ -444,7 +551,7 @@ test("steering releases a waiting parent; its child still delivers its reply onc
 
 test("aborting the parent does not stop the child or let its reply restart the parent", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const waiting = nextResultCall(h.client);
+  const waiting = nextToolCall(h.client, "sub_result");
   await h.client.prompt("integration:read-via-wait");
   await waiting;
   const child = await h.pid();
@@ -490,15 +597,29 @@ test("stop never widens or partially applies an invalid selection", async () => 
   });
 }, 30000);
 
-test("operator pause stops the child and session replacement cleans up a resumed execution", async () => {
+test("only the operator can release an operator pause; session replacement cleans up the resumed execution", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  await h.ask("start");
+  const { id } = await h.start();
   const child = await h.pid();
   const journal = await h.journal();
   await h.client.prompt("/sub:pause");
   expect(() => process.kill(child, 0)).toThrow();
-  await h.ask("wait");
-  expect(await h.result()).toEqual({ states: ["paused"], updates: [] });
+  await h.ask(`refine-task:${id}`);
+  expect((await h.lastTool("sub_message")).isError).toBe(true);
+  await h.ask(`control:${JSON.stringify({ action: "continue", ids: [id] })}`);
+  expect((await h.lastTool("sub_control")).isError).toBe(true);
+  await h.ask(`wait:${id}`);
+  expect(await h.result()).toEqual({
+    states: ["paused"],
+    updates: [],
+    operatorPaused: [id],
+  });
+  await h.ask(`inspect:${id}`);
+  expect(await h.result()).toMatchObject([
+    { id, status: "paused", operatorPaused: true },
+  ]);
+  expect(await readFile(h.marker, "utf8")).toBe(`${child}\n`);
+
   await rm(h.marker);
   await h.client.prompt("/sub:continue");
   const resumed = await h.pid();

@@ -131,6 +131,26 @@ setInterval(()=>{},1000);
   });
 }, 10000);
 
+test.each(["stop", "error"])(
+  "stopping after a saved %s preserves the final outcome",
+  async (stopReason) => {
+    const { worker } = await setup(`
+append(entry('u',user));
+append(entry('a',{...assistant,stopReason:'${stopReason}',errorMessage:'provider failed'}));
+emit({type:'agent_settled'}); setInterval(()=>{},1000);
+`);
+    const settled = nextEvent(worker, "agent_settled");
+    const running = worker.run("hello");
+    await settled;
+    await worker.stop();
+    const report = await running;
+    expect(report).toMatchObject({ text: "reply", interrupted: false });
+    expect(report.error).toBe(
+      stopReason === "error" ? "provider failed" : undefined,
+    );
+  },
+);
+
 test("a descendant holding pipes cannot keep an exited execution open or turn its reply into an interruption", async () => {
   const { worker } = await setup(`
 append(entry('u',user)); append(entry('a',assistant));

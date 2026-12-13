@@ -81,7 +81,113 @@ function setup(maxWorkers = 1) {
   return { c, workers, start };
 }
 
+function receive(c: Coordinator) {
+  c.markDelivered(c.inbox());
+  c.beginTurn();
+}
+
+describe("parent decisions", () => {
+  it.each([
+    { text: "Done" },
+    { text: "NEEDS_INPUT: Which API?" },
+    { error: "No credentials" },
+  ])(
+    "preserves %o against the entire tool batch that receives it",
+    async (report) => {
+      const { c, workers, start } = setup(2);
+      const a = start();
+      const b = start();
+      workers[0]!.close();
+      await c.wait([a]);
+      receive(c);
+      workers[1]!.close(report);
+      const snapshot = await c.wait([b]);
+      for (const stage of ["before delivery", "same turn"]) {
+        if (stage === "same turn") c.markDelivered(snapshot);
+        await expect(c.message(b, "stale")).rejects.toThrow("later turn");
+        await expect(c.control("stop", "all")).rejects.toThrow("later turn");
+        expect(() => c.acceptMany([a, b])).toThrow("later turn");
+        expect(c.get(b)).toMatchObject({
+          response: report.text ?? "answer",
+          error: report.error,
+          unsent: 0,
+        });
+        expect(c.get(a).status).toBe("ready");
+      }
+      c.beginTurn();
+      c.markDelivered(c.getMany([a, b])); // Re-reading cannot renew the barrier.
+      await c.message(b, "informed");
+      expect(workers[2]!.run).toHaveBeenCalledExactlyOnceWith("informed");
+      workers[2]!.close();
+      await c.dispose();
+    },
+  );
+
+  it("preserves a completed reply even when its process is still winding down", async () => {
+    const { c, workers, start } = setup();
+    const id = start();
+    const sending = c.message(id, "stale");
+    workers[0]!.close({ text: "NEEDS_INPUT: Which API?" });
+    await expect(sending).rejects.toThrow("not sent");
+    expect(c.inbox()).toMatchObject([{ id, status: "question", unsent: 0 }]);
+    expect(workers).toHaveLength(1);
+    receive(c);
+    await c.message(id, "v2");
+    expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("v2");
+    workers[1]!.close();
+    await c.dispose();
+  });
+});
+
 describe("pausing and redirecting", () => {
+  it.each([{ error: "late failure" }, { text: "NEEDS_INPUT: Scope?" }])(
+    "a user hold survives %o during shutdown; release is not a retry",
+    async (report) => {
+      const { c, workers, start } = setup();
+      const id = start();
+      const pausing = c.control("pause", [id], "operator");
+      await expect(c.message(id, "during shutdown")).rejects.toThrow(
+        "/sub:continue",
+      );
+      workers[0]!.close(report);
+      await pausing;
+      receive(c);
+      expect(c.get(id)).toMatchObject({
+        response: report.text ?? "answer",
+        error: report.error,
+        operatorPaused: true,
+        delivered: true,
+      });
+      await expect(c.message(id, "retry")).rejects.toThrow("/sub:continue");
+      await expect(c.control("stop", "all")).rejects.toThrow("/sub:continue");
+      expect(() => c.acceptMany([id])).toThrow("/sub:continue");
+      await c.control("continue", "all", "operator");
+      expect(c.get(id).operatorPaused).toBeUndefined();
+      expect(workers).toHaveLength(1);
+      await c.message(id, "ok");
+      expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("ok");
+      workers[1]!.close();
+      await c.dispose();
+    },
+  );
+
+  it("checks holds before resuming any task and lets the user take over existing pauses", async () => {
+    const { c, workers, start } = setup();
+    const a = start(),
+      b = start();
+    const pause = c.control("pause", "all");
+    workers[0]!.close({ interrupted: true });
+    await pause;
+    await c.control("pause", [b], "operator");
+    await expect(c.control("continue", "all")).rejects.toThrow("/sub:continue");
+    expect(c.get(a).status).toBe("paused");
+    await c.control("pause", "all", "operator");
+    await expect(c.message(a, "again")).rejects.toThrow("/sub:continue");
+    await c.control("stop", "all", "operator");
+    expect(workers).toHaveLength(1);
+    await c.dispose();
+  });
+
   it("pausing every task holds queued work too, and each continues on its own", async () => {
     const { c, workers, start } = setup();
     const ids = ["first", "second", "third"].map(start);
@@ -162,6 +268,7 @@ describe("pausing and redirecting", () => {
       error: "A failed",
     });
     expect(workers).toHaveLength(1);
+    receive(c);
     await c.message(id, "Retry");
     expect(workers[1]!.run).toHaveBeenCalledExactlyOnceWith("B\n\nRetry");
     workers[1]!.close();
@@ -199,6 +306,7 @@ it("queueing a retry clears the failed outcome but preserves its report and unsa
   });
   const old = (await c.wait([id]))[0]!;
   c.markDelivered([old]);
+  c.beginTurn();
   await c.message(id, "Again.");
   const queued = c.get(id);
   expect(queued).toMatchObject({
@@ -251,6 +359,7 @@ describe("synchronous races", () => {
     workers[1]!.close();
     workers[2]!.close();
     await tick();
+    receive(c);
     await c.control("stop", [first]);
     await c.dispose();
   });
@@ -273,6 +382,7 @@ it("keeps every report readable through its first handoff, even after FIFO displ
     store.put("z"); // FIFO displaces the oldest report before anything has been delivered.
     const { result, handoff } = prepareToolResult(tasks, store, "wait");
     c.markDelivered(handoff);
+    c.beginTurn();
     c.acceptMany(ids);
     const batch = JSON.parse(result.content[0]!.text).report;
     expect(batch.file).toBeDefined(); // The envelope must not evict its own references.
@@ -329,15 +439,18 @@ describe("usage", () => {
     expect(c.drainUsage()).toEqual(usage(12, 3, 185));
     expect(c.drainUsage()).toBeUndefined();
 
+    receive(c);
     await c.message(id, "next");
     workers[1]!.close({ usage: usage(20, 10, 270), error: "failed" });
     await tick();
     expect(c.drainUsage()).toEqual(usage(8, 7, 85)); // Failed work is charged too.
+    receive(c);
     await c.message(id, "again");
     workers[2]!.close({ usage: undefined, error: "unreadable" });
     await tick();
     expect(c.get(id).tokens).toBe(300); // The last confirmed snapshot stands.
     expect(c.drainUsage()).toBeUndefined();
+    receive(c);
     await c.control("stop", [id]);
     expect(c.summary()).toEqual({ inputTokens: 20, outputTokens: 10 });
     await c.dispose();
@@ -390,7 +503,7 @@ describe("task groups", () => {
 
     const notifications = vi.fn(() => c.list());
     const unsubscribe = c.subscribe(notifications);
-    expect(() => c.acceptMany([first, second, third])).toThrow("Cannot accept");
+    expect(() => c.acceptMany([second, first, third])).toThrow("Cannot accept");
     expect(notifications).not.toHaveBeenCalled();
     expect(c.getMany(ids)).toMatchObject([
       { id: third, status: "queued" },
@@ -409,8 +522,10 @@ describe("task groups", () => {
     ]);
 
     c.markDelivered(c.getMany([first, third]));
+    c.beginTurn();
     expect(() => c.acceptMany(ids)).toThrow(/undelivered/);
     c.markDelivered([c.get(second)]);
+    c.beginTurn();
     notifications.mockClear();
     expect(c.acceptMany(ids)).toMatchObject(
       ids.map((id) => ({ id, status: "accepted" })),
@@ -442,6 +557,7 @@ describe("task groups", () => {
         { id: a, status: outcome.error ? "failed" : "question" },
       ]);
       c.markDelivered(snapshot);
+      c.beginTurn();
 
       const next = c.wait(ids);
       await c.message(a, "Try v2");
@@ -459,6 +575,7 @@ describe("task groups", () => {
       expect(c.inbox()).toMatchObject([{ id: a, status: "question" }]);
       expect(() => c.acceptMany([a])).toThrow(/undelivered/);
       c.markDelivered(latest);
+      c.beginTurn();
       expect(c.acceptMany([a])).toMatchObject([{ id: a, status: "accepted" }]);
       workers[1]!.close();
       await c.dispose();
@@ -473,6 +590,7 @@ describe("task groups", () => {
     const id = start();
     workers[0]!.close();
     const previous = await c.wait([id]);
+    receive(c);
     await c.message(id, "Retry");
     workers[1]!.close();
     const current = await c.wait([id]);

@@ -78,8 +78,14 @@ export function createWorker(
         entry.type === "message" && !known.has(entry.id) ? [entry.message] : [],
       );
       const reply = fresh.findLast((message) => message.role === "assistant");
-      // Exit is not success: only a new saved reply that ended normally is.
-      if (!stopRequested && !error) {
+      // A stop can race a final journal write. Keep a saved conclusion,
+      // but never promote a partial tool turn or an abort to an answer.
+      const interrupted =
+        stopRequested &&
+        reply?.stopReason !== "stop" &&
+        reply?.stopReason !== "error" &&
+        reply?.stopReason !== "length";
+      if (!interrupted && !error) {
         const diagnostics = stderr.trim() ? `: ${stderr.trim()}` : "";
         if (!reply) fail(`No new assistant response${diagnostics}`);
         else if (reply.stopReason !== "stop")
@@ -92,7 +98,7 @@ export function createWorker(
         text: contentText(reply?.content ?? []),
         usage: entries && sessionUsage(entries),
         ...(error ? { error } : {}),
-        interrupted: stopRequested,
+        interrupted,
         inputPersisted: fresh.some((message) => message.role === "user"),
         saved: entries !== undefined,
         sessionLost,

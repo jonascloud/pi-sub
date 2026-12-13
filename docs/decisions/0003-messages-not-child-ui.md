@@ -10,7 +10,9 @@ At execution end classify a failure as `failed`, a successful reply starting wit
 
 ## Delivery and observation
 
-The current outcomes are the inbox. Each carries its own delivery bit. Handing the result or its reference to Pi counts as delivery, not proof it was read or resolved. A tool return, boundary message and idle notification all consume the same novelty. A follow-up replaces the outcome; a late handoff must not consume its replacement. No second queue, cursor or model acknowledgement is required.
+The current outcomes are the inbox. Each records the parent turn of its first delivery. Handing the result or its reference to Pi counts as delivery, not proof it was read or resolved. A tool return, boundary message and idle notification all consume the same novelty. A follow-up replaces the outcome; a late handoff must not consume its replacement. No second queue, cursor or model acknowledgement is required.
+
+All tool calls in a single assistant response are planned together. Sequential execution is not another opportunity to decide. At `turn_start` rotate a private identity; only a delivery under an earlier identity permits the parent to replace or discard that outcome. This protects replies that arrive between a decision and its execution as well as replies delivered by an earlier call in the same response. Re-reading a result does not move its first delivery. No turn identity crosses the model boundary.
 
 - **Inspect** returns the selected snapshots in order, even after delivery.
 - **Wait** joins exactly the selected tasks with one deadline. Ordinary replies wait for the group. A new question or failure, a pause, timeout or user steering returns early. Return all `states` in request order and only unseen results in `updates`, each identified by task ID. A delivered question stays visible without repeating its text or waking the same join again. Freeze this distinction in oversized handoffs too ([0007](0007-bounded-report-cache.md)).

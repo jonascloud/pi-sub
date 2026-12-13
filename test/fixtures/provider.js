@@ -12,6 +12,16 @@ const call = (...tools) =>
   fauxAssistantMessage(tools, { stopReason: "toolUse" });
 const task = (prompt = "Return a test response.", description = "Test task") =>
   fauxToolCall("sub_task", { prompt, description });
+const parentGate = () =>
+  fauxToolCall("bash", {
+    command: "while [ ! -f parent-release ]; do sleep 0.05; done",
+    timeout: 20,
+  });
+const messageTask = (id) =>
+  fauxToolCall("sub_message", {
+    id,
+    message: "Check the production schema.",
+  });
 
 async function respond({ messages }, { signal } = {}) {
   const user = messages.findLastIndex((m) => m.role === "user");
@@ -77,10 +87,7 @@ async function respond({ messages }, { signal } = {}) {
           return call(
             task(undefined, "First review"),
             task(undefined, "Second review"),
-            fauxToolCall("bash", {
-              command: "while [ ! -f parent-release ]; do sleep 0.05; done",
-              timeout: 20,
-            }),
+            parentGate(),
           );
         case "report":
           return call(
@@ -111,13 +118,17 @@ async function respond({ messages }, { signal } = {}) {
               ...(offset === undefined ? {} : { timeout: Number(offset) }),
             }),
           );
-        case "refine-task":
+        case "wait-then-finish": {
+          const ids = arg.split(",");
           return call(
-            fauxToolCall("sub_message", {
-              id: arg ?? taskId(),
-              message: "Check the production schema.",
-            }),
+            fauxToolCall("sub_result", { ids, wait: true }),
+            fauxToolCall("sub_result", { ids, finish: true }),
           );
+        }
+        case "delayed-message":
+          return call(parentGate(), messageTask(arg));
+        case "refine-task":
+          return call(messageTask(arg ?? taskId()));
         case "failure":
           return call(task("integration:large-error"));
         case "read-via-wait":

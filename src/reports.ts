@@ -75,7 +75,8 @@ function update(task: TaskView) {
 
 function commandResult(task: TaskView) {
   const { id, status } = task;
-  if (isUpdate(task)) return { ...update(task), status };
+  const operatorPaused = task.operatorPaused || undefined;
+  if (isUpdate(task)) return { ...update(task), status, operatorPaused };
   if (status === "paused")
     return {
       id,
@@ -83,15 +84,23 @@ function commandResult(task: TaskView) {
       unsent: task.unsent || undefined,
       error: task.error,
       report: task.report,
+      operatorPaused,
     };
-  return { id, status };
+  return { id, status, operatorPaused };
 }
 
 function taskReport(task: TaskView) {
   const { id, status, report } = task;
-  if (status === "accepted") return { id, status };
-  if (status === "stopped") return { id, status, report, error: task.error };
-  return { ...snapshot(task), report, delivered: task.delivered || undefined };
+  const operatorPaused = task.operatorPaused || undefined;
+  if (status === "accepted") return { id, status, operatorPaused };
+  if (status === "stopped")
+    return { id, status, report, error: task.error, operatorPaused };
+  return {
+    ...snapshot(task),
+    report,
+    delivered: task.delivered || undefined,
+    operatorPaused,
+  };
 }
 
 /** Transcript diagnostics contain only previews, never another full report. */
@@ -102,6 +111,7 @@ function taskDetails(task: TaskView) {
     execution: `${task.execution.provider}/${task.execution.model}:${task.execution.thinking}`,
     sessionFile: task.sessionFile,
     status: task.status,
+    operatorPaused: task.operatorPaused || undefined,
     turns: task.turns,
     toolUses: task.toolUses,
     tokens: task.tokens,
@@ -128,41 +138,42 @@ function envelope(
   tasks: readonly TaskView[] = [],
 ) {
   if (Buffer.byteLength(text) <= ENVELOPE_BYTES)
-    return { content: text, report: undefined, shown: tasks };
+    return { content: text, report: undefined };
   const references = new Set(
     tasks.flatMap((task) => (task.report ? [task.report.id] : [])),
   );
   const report = store.put(text, { references });
-  return batchPreview(summary, report, tasks);
+  return { content: JSON.stringify({ summary, report }), report };
 }
 
-/** Prioritize decisions in the preview without reordering the cached batch. */
-function batchPreview(
-  summary: string,
-  report: ReportRef,
-  tasks: readonly TaskView[],
-) {
-  const rows = {
-    question: [] as TaskView[],
-    failure: [] as TaskView[],
-    other: [] as TaskView[],
-  };
+/** Prioritize fresh outcomes without reordering the payload or the handoff. */
+function previewRows(tasks: readonly TaskView[]) {
+  const buckets: TaskView[][] = [[], [], [], []];
   let attentionCount = 0;
   for (const task of tasks) {
     const urgent = interrupts(task);
     if (urgent) attentionCount++;
-    const bucket = !urgent
-      ? rows.other
-      : task.status === "question"
-        ? rows.question
-        : rows.failure;
+    const rank = urgent
+      ? task.status === "question"
+        ? 0
+        : 1
+      : isUpdate(task)
+        ? 2
+        : 3;
+    const bucket = buckets[rank]!;
     if (bucket.length < MAX_PREVIEWS) bucket.push(task);
   }
-  const shown = [...rows.question, ...rows.failure, ...rows.other].slice(
-    0,
-    MAX_PREVIEWS,
-  );
-  const urgent = shown
+  return { shown: buckets.flat().slice(0, MAX_PREVIEWS), attentionCount };
+}
+
+function batchPreview(
+  summary: string,
+  report: ReportRef,
+  shown: readonly TaskView[],
+  attentionCount: number,
+  held: readonly string[],
+) {
+  const attention = shown
     .slice(0, attentionCount)
     .map(({ id, response, error }) =>
       error === undefined
@@ -170,18 +181,23 @@ function batchPreview(
         : { id, error: excerpt(error, 240) },
     );
   // Escapes count against the serialized budget, not the raw preview size.
-  while (urgent.length) {
-    const content = JSON.stringify({
+  for (;;) {
+    const payload = {
       summary,
       report,
-      attentionCount,
-      attention: urgent,
-    });
-    if (Buffer.byteLength(content) <= ENVELOPE_BYTES)
-      return { content, report, shown };
-    urgent.pop();
+      attentionCount: attentionCount || undefined,
+      attention: attention.length ? attention : undefined,
+    };
+    const content = JSON.stringify(payload);
+    if (Buffer.byteLength(content) <= ENVELOPE_BYTES || !attention.length) {
+      if (held.length) {
+        const withHolds = JSON.stringify({ ...payload, operatorPaused: held });
+        if (Buffer.byteLength(withHolds) <= ENVELOPE_BYTES) return withHolds;
+      }
+      return content;
+    }
+    attention.pop();
   }
-  return { content: JSON.stringify({ summary, report }), report, shown };
 }
 
 function taskHandoff(
@@ -189,23 +205,38 @@ function taskHandoff(
   tasks: readonly TaskView[],
   store: ReportStore,
   label: string,
+  held = heldIds(tasks),
 ) {
-  const failures = tasks.filter((task) => task.error !== undefined).length;
-  const { content, report, shown } = envelope(
-    text,
-    store,
-    `${tasks.length} ${label}; ${failures} with errors.`,
-    tasks,
+  const statusCounts = countStatuses(tasks);
+  const states = Object.entries(statusCounts).map(
+    ([status, count]) => `${count} ${status}`,
   );
+  const summary =
+    [
+      `${tasks.length} ${label}`,
+      states.join(", "),
+      held.length ? `${held.length} held by operator` : undefined,
+    ]
+      .filter(Boolean)
+      .join("; ") + ".";
+  const { content, report } = envelope(text, store, summary, tasks);
+  const { shown, attentionCount } = previewRows(tasks);
   return {
-    content,
+    content: report
+      ? batchPreview(summary, report, shown, attentionCount, held)
+      : content,
     details: {
       tasks: shown.map(taskDetails),
-      ...(report
-        ? { report, count: tasks.length, statusCounts: countStatuses(tasks) }
+      ...(report ? { report } : {}),
+      ...(shown.length < tasks.length
+        ? { count: tasks.length, statusCounts }
         : {}),
     },
   };
+}
+
+function heldIds(tasks: readonly TaskView[]) {
+  return tasks.filter((task) => task.operatorPaused).map((task) => task.id);
 }
 
 /** A join always shows the whole selection, but delivers only unseen outcomes.
@@ -221,11 +252,13 @@ export function prepareToolResult(
       ? { ...t, response: "", error: undefined, report: undefined }
       : t,
   );
+  const held = heldIds(tasks);
   const payload =
     mode === "wait"
       ? {
           states: shown.map((t) => t.status),
           updates: shown.filter(isUpdate).map(update),
+          operatorPaused: held.length ? held : undefined,
         }
       : Array.isArray(value)
         ? shown.map(taskReport)
@@ -235,6 +268,7 @@ export function prepareToolResult(
     shown,
     store,
     "subagent task results",
+    held,
   );
   return {
     result: { content: [{ type: "text" as const, text: content }], details },
@@ -255,6 +289,7 @@ function replyText(task: TaskView) {
       : `${header} failed\n${error}${response ? `\n\nLast response:\n${response}` : ""}`;
   return [
     body,
+    task.operatorPaused ? `Subagent ${id} is held by the operator.` : "",
     unsent ? `Unsent instructions: ${unsent}` : "",
     report ? reportLink(report) : "",
   ]

@@ -41,6 +41,7 @@ sub_result({ ids: [a, b], wait: true })
 // { states: ["question", "active"],
 //   updates: [{ id: a, response: "NEEDS_INPUT: Which API version?" }] }
 
+// On the next model turn:
 sub_message({ id: a, message: "Use v2." })
 sub_result({ ids: [a, b], wait: true })
 ```
@@ -49,9 +50,11 @@ sub_result({ ids: [a, b], wait: true })
 
 **Inspect** with `sub_result({ ids: [a, b] })` to see current snapshots, including previously delivered replies. A tool return counts as delivery, just like an automatic message. Neither closes the conversation. Use distinct IDs, including for a single task (`[a]`). Unknown or removed IDs are errors.
 
-**Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must already have been delivered. A successful finish confirms IDs and acceptance without repeating the replies.
+**Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must have been delivered before this model turn. A successful finish confirms IDs and acceptance without repeating the replies.
 
-A message can also redirect queued work or continue a paused or failed task. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
+**Follow up** with a message. The parent can redirect queued or active work and resume work it paused. If a new reply or failure arrives before the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
+
+If a saved answer wins the race with a correction, the answer stands and the correction is rejected. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
 
 ### Reports
 
@@ -71,13 +74,15 @@ Aborting the parent, for example with Escape, stops only the parent. Children ke
 /sub:stop [task-id]
 ```
 
-For these slash commands, omitting the ID means all applicable tasks. The model tool `sub_control` has no implicit target: the whole selection is checked before any task is changed. `/sub:pause` without an ID stops everything: it pauses every child and aborts the parent. Paused children stay paused until `/sub:continue`, a `sub_control` continue or a message. In RPC, send `prompt("/sub:pause")`.
+For these slash commands, omitting the ID means all applicable tasks. The model tool `sub_control` has no implicit target: the whole selection is checked before any task is changed. `/sub:pause` without an ID stops everything: it pauses every child and aborts the parent. In RPC, send `prompt("/sub:pause")`.
+
+**Only you can release a user pause**, using `/sub:continue`. The parent can inspect the task and read its reports, but cannot resume, replace or remove it. You can still discard it with `/sub:stop`. If an answer or failure arrives during shutdown, releasing the pause leaves that outcome in place without starting another execution. Inspections mark held tasks with `operatorPaused: true`; waits list their IDs in `operatorPaused` when applicable.
 
 Pausing terminates the process (SIGTERM, then SIGKILL) and continuation restarts it on the same session. It does not undo writes or external effects.
 
 A failed execution leaves its task open. The parent receives the failure like a reply, and a message continues the session, resending instructions that never reached it. Nothing retries on its own. A lost or corrupt journal can prevent continuation.
 
-Queued, paused and ready tasks hold no process. Shutdown, reload and session replacement close all executions and delete the temporary workspace; reopening a saved conversation starts without tasks.
+Only active tasks hold a process. Finish and stop remove the task and discard its native journal, not its cached reports. Shutdown, reload and session replacement close all executions and delete the temporary workspace; reopening a saved conversation starts without tasks.
 
 ## Views and usage
 
