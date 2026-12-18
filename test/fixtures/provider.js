@@ -10,8 +10,12 @@ import { setTimeout as delay } from "node:timers/promises";
 const child = process.env.PI_SUB_CHILD === "1";
 const call = (...tools) =>
   fauxAssistantMessage(tools, { stopReason: "toolUse" });
-const task = (prompt = "Return a test response.", description = "Test task") =>
-  fauxToolCall("sub_task", { prompt, description });
+const task = (
+  prompt = "Return a test response.",
+  description = "Test task",
+  model = "worker-test/fake",
+  thinking = "off",
+) => fauxToolCall("sub_task", { prompt, description, model, thinking });
 const parentGate = () =>
   fauxToolCall("bash", {
     command: "while [ ! -f parent-release ]; do sleep 0.05; done",
@@ -104,7 +108,7 @@ async function respond({ messages }, { signal } = {}) {
           );
         case "report":
           return call(
-            fauxToolCall("sub_result", {
+            fauxToolCall("sub_report", {
               report: arg,
               offset: Number(offset),
               limit: 4096,
@@ -118,24 +122,30 @@ async function respond({ messages }, { signal } = {}) {
             ),
           );
         case "inspect":
-        case "wait":
-        case "finish":
-        case "finish-with-wait":
           return call(
-            fauxToolCall("sub_result", {
+            fauxToolCall("sub_inspect", {
               ids: arg?.split(",") ?? [taskId()],
-              ...(scenario === "wait" || scenario === "finish-with-wait"
-                ? { wait: true }
-                : {}),
-              ...(scenario.startsWith("finish") ? { finish: true } : {}),
+            }),
+          );
+        case "wait":
+          return call(
+            fauxToolCall("sub_wait", {
+              ids: arg?.split(",") ?? [taskId()],
               ...(offset === undefined ? {} : { timeout: Number(offset) }),
             }),
           );
-        case "wait-then-finish": {
+        case "stop":
+          return call(
+            fauxToolCall("sub_control", {
+              ids: arg?.split(",") ?? [taskId()],
+              action: "stop",
+            }),
+          );
+        case "wait-then-stop": {
           const ids = arg.split(",");
           return call(
-            fauxToolCall("sub_result", { ids, wait: true }),
-            fauxToolCall("sub_result", { ids, finish: true }),
+            fauxToolCall("sub_wait", { ids }),
+            fauxToolCall("sub_control", { ids, action: "stop" }),
           );
         }
         case "delayed-message":
@@ -146,13 +156,18 @@ async function respond({ messages }, { signal } = {}) {
           return call(messageTask(arg, correction));
         case "failure":
           return call(task("integration:large-error"));
-        case "start-model":
+        case "start-model": {
+          const { model, thinking } = JSON.parse(
+            prompt.slice("integration:start-model:".length),
+          );
           return call(
             fauxToolCall("sub_task", {
               prompt: "Return a test response.",
-              model: prompt.slice("integration:start-model:".length),
+              model,
+              thinking,
             }),
           );
+        }
         case "read-via-wait":
         case "start":
           return call(task());
@@ -171,7 +186,7 @@ async function respond({ messages }, { signal } = {}) {
       !last.isError &&
       scenario === "read-via-wait"
     )
-      return call(fauxToolCall("sub_result", { ids: [taskId()], wait: true }));
+      return call(fauxToolCall("sub_wait", { ids: [taskId()] }));
   }
   return fauxAssistantMessage("fake response");
 }
@@ -181,7 +196,7 @@ export default function (pi) {
     // Keep the aborted wait in flight until the next prompt enters Pi.
     const correction = Promise.withResolvers();
     pi.on("tool_result", async (event) => {
-      if (event.toolName !== "sub_result") return;
+      if (event.toolName !== "sub_wait") return;
       writeFileSync("abort-in-flight", "");
       await correction.promise;
     });
@@ -195,7 +210,7 @@ export default function (pi) {
   const faux = createFauxCore({
     provider: "worker-test",
     models: (process.env.WORKER_TEST_MODEL_TRACE
-      ? ["fake", "other"]
+      ? ["fake", "other", "extra"]
       : ["fake"]
     ).map((id) => ({ id, reasoning: true })),
     // Test large handoffs, not thousands of tiny streaming deltas.

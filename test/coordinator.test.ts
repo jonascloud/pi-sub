@@ -104,8 +104,7 @@ describe("parent decisions", () => {
       for (const stage of ["before delivery", "same turn"]) {
         if (stage === "same turn") c.markDelivered(snapshot);
         await expect(c.message(b, "stale")).rejects.toThrow("later turn");
-        await expect(c.control("stop", "all")).rejects.toThrow("later turn");
-        expect(() => c.acceptMany([a, b])).toThrow("later turn");
+        await expect(c.control("stop", [a, b])).rejects.toThrow("later turn");
         expect(c.get(b)).toMatchObject({
           response: report.text ?? "answer",
           error: report.error,
@@ -146,7 +145,7 @@ describe("parent decisions", () => {
     expect(c.inbox()).toEqual([]);
     c.beginTurn();
     await c.message(ids[1], "answer");
-    const discard = c.control("stop", "all");
+    const discard = c.control("stop", ids.slice(1, 4));
     workers[4].close({ interrupted: true });
     expect((await discard).map((t) => t.status)).toEqual([
       "stopped",
@@ -178,7 +177,7 @@ describe("pausing and redirecting", () => {
     const { c, workers, start } = setup();
     const id = start();
     const pause = async (inputPersisted: boolean) => {
-      const pausing = c.control("pause", "all");
+      const pausing = c.pauseRunning();
       workers.at(-1)!.close({ interrupted: true, inputPersisted });
       await pausing;
     };
@@ -211,7 +210,7 @@ describe("pausing and redirecting", () => {
   it("pausing all preserves winning outcomes and resends only unsaved instructions", async () => {
     const { c, workers, start } = setup();
     const ids = ["reply", "question", "failure", "unsaved"].map(start);
-    const pausing = c.control("pause", "all");
+    const pausing = c.pauseRunning();
     workers[0].close();
     workers[1].close({ text: "NEEDS_INPUT: Which API?" });
     workers[2].close({ error: "late failure" });
@@ -247,7 +246,7 @@ describe("pausing and redirecting", () => {
     const { c, workers, start } = setup();
     const briefs = ["a", "b", "c", "d", "queued"];
     const ids = briefs.map(start);
-    const pausing = c.control("pause", "all");
+    const pausing = c.pauseRunning();
     expect(c.get(ids[4]).status).toBe("paused");
     for (const worker of workers) worker.close({ interrupted: true });
     await pausing;
@@ -418,7 +417,7 @@ it("keeps first-delivery evidence through the next decision despite concurrent w
     // An interrupted execution has no inbox delivery, yet its report must follow
     // the same one-turn schedule without staying pinned until teardown.
     start();
-    const pausing = c.control("pause", "all");
+    const pausing = c.pauseRunning();
     workers[0].close({ interrupted: true, text: "partial draft" });
     const [paused] = await pausing;
     const ids = Array.from({ length: count }, () => start());
@@ -442,7 +441,7 @@ it("keeps first-delivery evidence through the next decision despite concurrent w
     store.put("another worker finished");
     c.beginTurn();
     store.put("y".repeat(4000));
-    c.acceptMany(ids);
+    await c.control("stop", ids);
     const {
       report: batch,
       answers,
@@ -515,7 +514,7 @@ it("folds delivered sessions out of live work until a follow-up", async () => {
   await c.wait([b]);
   receive(c);
   expect(c.outstanding()).toEqual([]);
-  c.acceptMany([a, b]);
+  await c.control("stop", [a, b]);
   expect(c.summary()).toEqual({
     delivered: 98,
     inputTokens: 103,
@@ -557,9 +556,22 @@ describe("usage", () => {
     expect(c.drainUsage()).toEqual(usage(8, 7, 85)); // Failed work is charged too.
     receive(c);
     await c.message(id, "again");
+    workers[2]!.emit({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "tentative" }],
+        stopReason: "stop",
+        usage: usage(5, 4, 41),
+      },
+    } as unknown as WorkerEvent);
+    expect(c.get(id).tokens).toBe(350);
+    expect(c.summary()).toMatchObject({ inputTokens: 25, outputTokens: 14 });
     workers[2]!.close({ usage: undefined, error: "unreadable" });
     await tick();
-    expect(c.get(id).tokens).toBe(300); // The last confirmed snapshot stands.
+    // Unreadable exit drops tentative streamed counts and keeps the confirmed snapshot.
+    expect(c.get(id).tokens).toBe(300);
+    expect(c.summary()).toMatchObject({ inputTokens: 20, outputTokens: 10 });
     expect(c.drainUsage()).toBeUndefined();
     receive(c);
     await c.control("stop", [id]);
@@ -580,7 +592,7 @@ it("rejects a blank brief before starting a worker", async () => {
 });
 
 describe("task groups", () => {
-  it("observes queued work in caller order, then accepts only the entire settled group", async () => {
+  it("observes queued work in caller order, then stops only the entire settled group after delivery", async () => {
     const { c, workers, start } = setup();
     const first = start("first");
     for (let i = 0; i < 3; i++) start();
@@ -607,8 +619,6 @@ describe("task groups", () => {
 
     const notifications = vi.fn(() => c.outstanding());
     const unsubscribe = c.subscribe(notifications);
-    expect(() => c.acceptMany([second, first, third])).toThrow("Cannot accept");
-    expect(notifications).not.toHaveBeenCalled();
     expect(c.getMany(ids)).toMatchObject([
       { id: third, status: "queued" },
       { id: first, status: "ready" },
@@ -628,12 +638,12 @@ describe("task groups", () => {
 
     c.markDelivered(c.inbox().filter((task) => task.id !== second));
     c.beginTurn();
-    expect(() => c.acceptMany(ids)).toThrow(/undelivered/);
+    await expect(c.control("stop", ids)).rejects.toThrow(/undelivered/);
     c.markDelivered([c.get(second)]);
     c.beginTurn();
     notifications.mockClear();
-    expect(c.acceptMany(ids)).toMatchObject(
-      ids.map((id) => ({ id, status: "accepted" })),
+    expect(await c.control("stop", ids)).toMatchObject(
+      ids.map((id) => ({ id, status: "stopped" })),
     );
     expect(notifications.mock.results.map(({ value }) => value)).toEqual([[]]);
     unsubscribe();
@@ -678,10 +688,12 @@ describe("task groups", () => {
       ]);
       c.markDelivered(snapshot); // An old handoff cannot consume a replacement.
       expect(c.inbox()).toMatchObject([{ id: a, status: "question" }]);
-      expect(() => c.acceptMany([a])).toThrow(/undelivered/);
+      await expect(c.control("stop", [a])).rejects.toThrow(/undelivered/);
       c.markDelivered(latest);
       c.beginTurn();
-      expect(c.acceptMany([a])).toMatchObject([{ id: a, status: "accepted" }]);
+      expect(await c.control("stop", [a])).toMatchObject([
+        { id: a, status: "stopped" },
+      ]);
       workers[1]!.close();
       await c.dispose();
     },
@@ -737,8 +749,30 @@ describe("task groups", () => {
     await c.wait([id]);
     expect(() => c.getMany([])).toThrow("must not be empty");
     await expect(c.wait([id, id])).rejects.toThrow("must be unique");
-    expect(() => c.acceptMany([id, "missing"])).toThrow("Unknown task");
+    await expect(c.control("stop", [id, "missing"])).rejects.toThrow(
+      "Unknown task",
+    );
     expect(c.get(id).status).toBe("ready");
+    await c.dispose();
+  });
+
+  it("releaseWaits resolves every open wait with current snapshots without stopping workers", async () => {
+    const { c, workers, start } = setup();
+    const a = start("A");
+    const b = start("B");
+    expect(c.hasWaits).toBe(false);
+    const first = c.wait([a]);
+    const second = c.wait([b, a]);
+    expect(c.hasWaits).toBe(true);
+    c.releaseWaits();
+    expect(c.hasWaits).toBe(false);
+    expect(await first).toMatchObject([{ id: a, status: "active" }]);
+    expect(await second).toMatchObject([
+      { id: b, status: "active" },
+      { id: a, status: "active" },
+    ]);
+    workers[0]!.close();
+    workers[1]!.close();
     await c.dispose();
   });
 });

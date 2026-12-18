@@ -31,8 +31,8 @@ export interface TaskView {
   description: string;
   execution: ModelChoice;
   sessionFile: string;
-  /** Accepted and stopped describe a task at its removal. */
-  status: TaskStatus | "accepted" | "stopped";
+  /** Stopped describes a task at its removal. */
+  status: TaskStatus | "stopped";
   activity: string;
   turns: number;
   toolUses: number;
@@ -64,6 +64,7 @@ type Execution = {
   started: number;
   activity: string;
   draft: string;
+  streamed: { input: number; output: number; totalTokens: number };
 };
 type Outcome = {
   status: OutcomeKind | "paused" | "stopped";
@@ -87,9 +88,6 @@ type Task = {
   turns: number;
   toolUses: number;
   usage?: Usage;
-  tokens: number;
-  inputTokens: number;
-  outputTokens: number;
 };
 
 function afterExit(
@@ -115,8 +113,8 @@ export class Coordinator {
   // admission, boundary checks or rendering.
   private readonly live = new Set<Task>();
   private turn = Symbol();
-  private active = 0;
-  private joins = new Set<() => void>();
+  private active = new Set<Execution>();
+  private joins = new Set<(force?: boolean) => void>();
   private usage?: Usage;
   private totals = { inputTokens: 0, outputTokens: 0 };
   private listeners = new Set<() => void>();
@@ -140,7 +138,13 @@ export class Coordinator {
     this.reports.beginTurn();
   }
   get running(): boolean {
-    return this.active !== 0;
+    return this.active.size !== 0;
+  }
+  get hasWaits(): boolean {
+    return this.joins.size !== 0;
+  }
+  releaseWaits(): void {
+    for (const check of [...this.joins]) check(true);
   }
   subscribe(listener: () => void) {
     this.listeners.add(listener);
@@ -186,7 +190,7 @@ export class Coordinator {
       activity: run?.activity ?? "",
       turns: t.turns,
       toolUses: t.toolUses,
-      tokens: t.tokens,
+      tokens: (t.usage?.totalTokens ?? 0) + (run?.streamed.totalTokens ?? 0),
       elapsedMs: t.elapsed + (run ? Date.now() - run.started : 0),
       // A worker winding down cannot answer the input waiting behind it.
       response:
@@ -199,9 +203,6 @@ export class Coordinator {
     };
   }
   private queue(t: Task) {
-    // A follow-up supersedes the whole outcome, not its cached report.
-    if ("report" in t.state && t.state.report)
-      this.reports.releaseAfterDecision(t.state.report.id);
     t.state = { status: "queued" };
     this.live.add(t);
   }
@@ -222,13 +223,16 @@ export class Coordinator {
     return this.group(ids).map((t) => this.view(t));
   }
   summary(): Summary {
-    return { ...this.totals, delivered: this.tasks.size - this.live.size };
-  }
-  private setTokens(t: Task, input: number, output: number) {
-    this.totals.inputTokens += input - t.inputTokens;
-    this.totals.outputTokens += output - t.outputTokens;
-    t.inputTokens = input;
-    t.outputTokens = output;
+    let { inputTokens, outputTokens } = this.totals;
+    for (const run of this.active) {
+      inputTokens += run.streamed.input;
+      outputTokens += run.streamed.output;
+    }
+    return {
+      inputTokens,
+      outputTokens,
+      delivered: this.tasks.size - this.live.size,
+    };
   }
   start(request: {
     prompt: string;
@@ -250,11 +254,8 @@ export class Coordinator {
       state: { status: "queued" },
       turns: 0,
       toolUses: 0,
-      tokens: 0,
       options: request.worker,
       pending: [request.prompt],
-      inputTokens: 0,
-      outputTokens: 0,
       session: "new",
       elapsed: 0,
     };
@@ -272,7 +273,7 @@ export class Coordinator {
     if (this.disposed || this.admitting) return;
     this.admitting = true;
     try {
-      while (!this.disposed && this.active < MAX_WORKERS) {
+      while (!this.disposed && this.active.size < MAX_WORKERS) {
         const t = this.nextQueued();
         if (!t) return;
         const worker = this.factory(
@@ -290,6 +291,7 @@ export class Coordinator {
           started: Date.now(),
           activity: "",
           draft: "",
+          streamed: { input: 0, output: 0, totalTokens: 0 },
           worker,
           input,
           done: worker
@@ -301,7 +303,7 @@ export class Coordinator {
         };
         t.pending = [];
         t.state = run;
-        this.active++;
+        this.active.add(run);
         this.emit();
       }
     } finally {
@@ -338,13 +340,11 @@ export class Coordinator {
         .join("\n");
       const draft = text ? excerpt(text, PREVIEW_BYTES) : run.draft;
       const { usage } = event.message;
-      t.tokens += usage?.totalTokens ?? 0;
-      if (usage)
-        this.setTokens(
-          t,
-          t.inputTokens + usage.input,
-          t.outputTokens + usage.output,
-        );
+      if (usage) {
+        run.streamed.input += usage.input;
+        run.streamed.output += usage.output;
+        run.streamed.totalTokens += usage.totalTokens;
+      }
       if (
         (!t.pending.length && draft !== run.draft) ||
         usage?.input ||
@@ -358,7 +358,7 @@ export class Coordinator {
     if (previous !== run.activity) this.emit();
   }
   private ended(t: Task, run: Execution, report: WorkerReport) {
-    this.active--;
+    this.active.delete(run);
     t.elapsed += Date.now() - run.started;
     const status = afterExit(t.stopping, run.intent, report);
     if (t.stopping && status !== "stopped") delete t.stopping;
@@ -370,10 +370,11 @@ export class Coordinator {
     if (report.usage) {
       // Whole-session snapshots replace the streamed counts; only their growth
       // is charged, as soon as it is confirmed.
-      this.usage = addUsage(this.usage, usageDelta(report.usage, t.usage));
+      const delta = usageDelta(report.usage, t.usage);
+      this.usage = addUsage(this.usage, delta);
+      this.totals.inputTokens += delta.input;
+      this.totals.outputTokens += delta.output;
       t.usage = report.usage;
-      t.tokens = report.usage.totalTokens;
-      this.setTokens(t, report.usage.input, report.usage.output);
     }
     // An interrupted or failed execution sends again what its session never saved.
     if (
@@ -487,49 +488,45 @@ export class Coordinator {
     this.emit();
     this.admit();
   }
-  private applicable(action: Control) {
-    if (action === "stop") return [...this.tasks.values()];
-    return [...this.live].filter(
+  private async pause(tasks: readonly Task[]): Promise<TaskView[]> {
+    const pausing = tasks.map((t) => {
+      if (t.state.status !== "queued") return this.end(t, "pause");
+      t.state = { status: "paused", response: "", delivered: false };
+    });
+    this.emit(true);
+    await Promise.all(pausing);
+    return tasks.map((t) => this.view(t));
+  }
+  /** Emergency stop: pause every active and queued task as one selection. */
+  async pauseRunning(): Promise<TaskView[]> {
+    const tasks = [...this.live].filter(
       ({ state, stopping }) =>
-        !stopping &&
-        (action === "continue"
-          ? state.status === "paused"
-          : state.status === "active" || state.status === "queued"),
+        !stopping && (state.status === "active" || state.status === "queued"),
     );
+    return this.pause(tasks);
   }
   /** Resolve the whole selection before an action can change any task. */
-  async control(
-    action: Control,
-    target: readonly string[] | "all",
-  ): Promise<TaskView[]> {
-    const tasks =
-      target === "all" ? this.applicable(action) : this.group(target);
+  async control(action: Control, ids: readonly string[]): Promise<TaskView[]> {
+    const tasks = this.group(ids);
     for (const t of tasks) {
       if (action !== "pause") this.requireDecision(t);
       else if (t.stopping) throw new Error(`Task is stopping: ${t.id}`);
       if (action === "continue" && t.state.status !== "paused")
         throw new Error(`Task is not paused: ${t.id}`);
     }
+    if (action === "pause") return this.pause(tasks);
     if (action === "continue") {
       for (const t of tasks) this.queue(t);
       this.emit();
       this.admit();
-    } else if (action === "pause") {
-      const pausing = tasks.map((t) => {
-        if (t.state.status !== "queued") return this.end(t, "pause");
-        t.state = { status: "paused", response: "", delivered: false };
-      });
-      this.emit(true);
-      await Promise.all(pausing);
-    } else {
-      for (const t of tasks) t.stopping = true;
-      await Promise.all(tasks.map((t) => this.end(t)));
-      this.remove(tasks.filter((t) => t.stopping));
-      return tasks.map((t) =>
-        this.view(t, t.stopping ? "stopped" : t.state.status),
-      );
+      return tasks.map((t) => this.view(t));
     }
-    return tasks.map((t) => this.view(t));
+    for (const t of tasks) t.stopping = true;
+    await Promise.all(tasks.map((t) => this.end(t)));
+    this.remove(tasks.filter((t) => t.stopping));
+    return tasks.map((t) =>
+      this.view(t, t.stopping ? "stopped" : t.state.status),
+    );
   }
   private remove(tasks: readonly Task[]) {
     let removed = false;
@@ -548,28 +545,14 @@ export class Coordinator {
     this.emit(true);
     this.admit();
   }
-  /** Removes the group only if every reply or failure needs no follow-up. */
-  acceptMany(ids: readonly string[]): TaskView[] {
-    const tasks = this.group(ids);
-    for (const t of tasks) {
-      this.requireDecision(t);
-      if (!isSettled(t.state.status))
-        throw new Error(
-          `Cannot accept a ${t.state.status} task; stop it instead`,
-        );
-    }
-    const accepted = tasks.map((t) => this.view(t, "accepted"));
-    this.remove(tasks);
-    return accepted;
-  }
   /** One handoff folds the exact outcomes it included, never their replacements. */
   markDelivered(views: readonly TaskView[]): void {
     let changed = false;
     for (const view of views) {
-      if (view.report) this.reports.releaseAfterDecision(view.report.id);
       const outcome = view[source];
       const task = this.tasks.get(view.id);
       if (!outcome || task?.state !== outcome || !isUpdate(outcome)) continue;
+      if (outcome.report) this.reports.releaseAfterDecision(outcome.report.id);
       task.state = { ...outcome, delivered: this.turn };
       this.live.delete(task);
       changed = true;
@@ -624,6 +607,7 @@ export class Coordinator {
   async dispose(): Promise<void> {
     this.disposed = true;
     await Promise.all(Array.from(this.live, (t) => this.end(t)));
+    this.active.clear();
     this.live.clear();
     this.tasks.clear();
     this.reports.dispose();

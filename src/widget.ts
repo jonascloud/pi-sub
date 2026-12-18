@@ -106,11 +106,15 @@ export function mountWidget(
       };
       const unsubscribe = coordinator.subscribe(update);
       update();
-      refresh = () => tui.requestRender();
-      unmount = () => {
+      let disposed = false;
+      const dispose = () => {
+        if (disposed) return;
+        disposed = true;
         unsubscribe();
         clearInterval(clock);
       };
+      refresh = () => tui.requestRender();
+      unmount = dispose;
       return {
         render: (width) =>
           renderWidget(
@@ -121,7 +125,7 @@ export function mountWidget(
             parentAborted(),
           ),
         invalidate() {},
-        dispose: unmount,
+        dispose,
       };
     },
     { placement: "aboveEditor" },

@@ -17,20 +17,24 @@ import {
 } from "./reports.ts";
 import type { ReportRef } from "./report-store.ts";
 
-type Tool = "sub_task" | "sub_message" | "sub_result" | "sub_control";
+type Tool =
+  | "sub_task"
+  | "sub_message"
+  | "sub_wait"
+  | "sub_inspect"
+  | "sub_report"
+  | "sub_control";
 type Args = {
   id?: string;
   ids?: string[];
-  all?: boolean;
   report?: string;
   offset?: number;
   description?: string;
   prompt?: string;
   model?: string;
+  thinking?: string;
   message?: string;
   action?: string;
-  wait?: boolean;
-  finish?: boolean;
 };
 // Saved transcripts can also contain a preformatted provider/model:thinking label.
 type TaskDetails = Omit<CurrentDetails, "execution"> & {
@@ -47,7 +51,6 @@ const activity = {
   question: "ask",
   ready: "ready",
   failed: "error",
-  accepted: "close",
   stopped: "stop",
 } satisfies Record<TaskView["status"], string>;
 
@@ -269,53 +272,71 @@ function renderDelivery(
   );
 }
 
+function callPresentation(
+  tool: Tool,
+  args: Args,
+  showModel: boolean,
+): { action: string; name?: string; suffix?: string; body?: string } {
+  const ids = Array.isArray(args.ids)
+    ? args.ids.filter((id) => typeof id === "string")
+    : [];
+  const selection = ids.map(taskLabel).join(", ");
+  const targets = ids.map((id) => `${taskLabel(id)} · ${id}`).join("\n");
+  switch (tool) {
+    case "sub_task": {
+      const model =
+        showModel && typeof args.model === "string" ? oneLine(args.model) : "";
+      const thinking =
+        model && typeof args.thinking === "string"
+          ? oneLine(args.thinking)
+          : "";
+      return {
+        action: "Delegate",
+        name: args.description || args.prompt,
+        suffix: model ? ` · ${model}${thinking ? `:${thinking}` : ""}` : "",
+        body: args.prompt,
+      };
+    }
+    case "sub_message":
+      return {
+        action: "Message",
+        name: typeof args.id === "string" ? taskLabel(args.id) : undefined,
+        body: args.message,
+      };
+    case "sub_wait":
+      return { action: "Wait for", name: selection, body: targets };
+    case "sub_inspect":
+      return { action: "Inspect", name: selection, body: targets };
+    case "sub_report":
+      return {
+        action: "Read report",
+        name: args.report,
+        body: `Byte offset: ${args.offset ?? 0}`,
+      };
+    case "sub_control":
+      return {
+        action:
+          { pause: "Pause", continue: "Continue", stop: "Stop" }[
+            args.action ?? ""
+          ] ?? "Control",
+        name: selection,
+        body: targets,
+      };
+  }
+}
+
 /** Requests name the action; results name the confirmed state. */
 export function taskToolRenderers(tool: Tool): ToolRenderers {
   return {
     renderCall(input, theme, context) {
-      const args = (input ?? {}) as Args;
-      const action = {
-        sub_task: "Delegate",
-        sub_message: "Message",
-        sub_result: args.report
-          ? "Read report"
-          : args.wait
-            ? "Wait for"
-            : args.finish
-              ? "Accept"
-              : "Read",
-        sub_control:
-          { pause: "Pause", continue: "Continue", stop: "Stop" }[
-            args.action ?? ""
-          ] ?? "Control",
-      }[tool];
-      const ids = Array.isArray(args.ids)
-        ? args.ids.filter((id) => typeof id === "string")
-        : [];
-      const selection = ids.map(taskLabel).join(", ");
-      const name = {
-        sub_task: args.description || args.prompt,
-        sub_message:
-          typeof args.id === "string" ? taskLabel(args.id) : undefined,
-        sub_result: args.report || selection,
-        sub_control: selection || (args.all === true ? "all tasks" : undefined),
-      }[tool];
-      const model =
-        (context.expanded || context.isError) &&
-        tool === "sub_task" &&
-        typeof args.model === "string"
-          ? ` · ${oneLine(args.model)}`
-          : "";
-      const head = `${action} · ${oneLine(name || "…", 80)}${model}`;
+      const { action, name, suffix, body } = callPresentation(
+        tool,
+        (input ?? {}) as Args,
+        context.expanded || context.isError,
+      );
+      const head = `${action} · ${oneLine(name || "…", 80)}${suffix ?? ""}`;
       if (!context.expanded)
         return rows([{ text: head, style: "title" }], theme, context.outputPad);
-      const targets = ids.map((id) => `${taskLabel(id)} · ${id}`).join("\n");
-      const body = {
-        sub_task: args.prompt,
-        sub_message: args.message,
-        sub_result: args.report ? `Byte offset: ${args.offset ?? 0}` : targets,
-        sub_control: targets,
-      }[tool];
       return wrapped(body ? `${head}\n\n${body}` : head, context.outputPad);
     },
     renderResult(result, { expanded }, theme, context) {

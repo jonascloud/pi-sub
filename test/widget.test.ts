@@ -131,14 +131,20 @@ test("widget notifications and clock ticks request renders without listing tasks
     vi.useRealTimers();
   });
   const requestRender = vi.fn();
-  let component: { render(width: number): string[] } | undefined;
+  let component:
+    { render(width: number): string[]; dispose?(): void } | undefined;
   const ui = {
     theme,
     setWidget(
       _key: string,
       factory: Parameters<ExtensionUIContext["setWidget"]>[1],
     ) {
-      component = factory?.(
+      if (!factory) {
+        component?.dispose?.();
+        component = undefined;
+        return;
+      }
+      component = factory(
         { requestRender } as unknown as Parameters<
           NonNullable<typeof factory>
         >[0],

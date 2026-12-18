@@ -14,23 +14,21 @@ import {
   getPackageDir,
   type JsonAgentSessionEvent,
   type RpcExtensionUIRequest,
-  type RpcExtensionUIResponse,
 } from "@earendil-works/pi-coding-agent";
 import { assistantTokens } from "./fixtures/journal.ts";
 
 // Real parent and child Pi processes. Only the provider is scripted.
 async function host({
-  configured = true,
+  enabledModels,
   trusted = true,
   env = {},
 }: {
-  configured?: boolean;
+  enabledModels?: string[];
   trusted?: boolean;
   env?: Record<string, string>;
 } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-sub-extension-"));
   const agentDir = join(cwd, "agent");
-  const config = join(agentDir, "pi-sub-model.json");
   const marker = join(cwd, "child-called");
   const starts = join(cwd, "child-starts");
   const gate = join(cwd, "release-child");
@@ -60,18 +58,9 @@ async function host({
     join(agentDir, "settings.json"),
     JSON.stringify({
       extensions: [resolve("test/fixtures/provider.js"), resolve("index.ts")],
-      enabledModels: ["worker-test/fake"],
+      ...(enabledModels ? { enabledModels } : {}),
     }),
   );
-  if (configured)
-    await writeFile(
-      config,
-      JSON.stringify({
-        provider: "worker-test",
-        model: "fake",
-        thinking: "off",
-      }),
-    );
   await client.start();
   const ask = (scenario: string) =>
     client.promptAndWait(`integration:${scenario}`, undefined, 15000);
@@ -121,7 +110,6 @@ async function host({
   return {
     client,
     cwd,
-    config,
     marker,
     release: () => writeFile(gate, ""),
     ask,
@@ -133,16 +121,17 @@ async function host({
       await ask(`control:${JSON.stringify({ action, ...target })}`);
       return lastTool("sub_control");
     },
-    result: () => toolJson("sub_result"),
+    wait: () => toolJson("sub_wait"),
+    inspect: () => toolJson("sub_inspect"),
     start: async (scenario = "start") => {
       await ask(scenario);
       return (await toolJson("sub_task")) as { id: string; status: string };
     },
     waitWithRelease: async (ids: string[], file: string) => {
-      await askAtTool(`wait:${ids.join(",")}`, "sub_result", () =>
+      await askAtTool(`wait:${ids.join(",")}`, "sub_wait", () =>
         writeFile(join(cwd, file), ""),
       );
-      return toolJson("sub_result");
+      return toolJson("sub_wait");
     },
     journal,
     replies,
@@ -171,70 +160,45 @@ function nextToolCall(client: RpcClient, name: string) {
   );
 }
 
-async function selectModel(
-  client: RpcClient,
-  args: string,
-  select: (options: string[]) => string | undefined,
-) {
-  // RpcClient exposes the UI requests but has no public method to answer them.
-  const off = client.onEvent(
-    (e: JsonAgentSessionEvent | RpcExtensionUIRequest) => {
-      if (e.type !== "extension_ui_request" || e.method !== "select") return;
-      const value = select(e.options);
-      const answer: RpcExtensionUIResponse = {
-        type: "extension_ui_response",
-        id: e.id,
-        ...(value === undefined ? { cancelled: true } : { value }),
-      };
-      client["process"]!.stdin!.write(`${JSON.stringify(answer)}\n`);
-    },
-  );
-  await client.prompt(`/sub:models ${args}`.trim()).finally(off);
-}
-
-test("changing the subagent model affects only new tasks, not the parent or a continuation", async () => {
+test("switching the session model affects only new tasks, not continuations", async () => {
   const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
   const first = await h.start();
   await h.ask(`wait:${first.id}`);
   const original = await h.journal();
-  const offered: string[][] = [];
-  await selectModel(h.client, "WORKER-TEST/oth", (options) => {
-    offered.push(options);
-    return options.includes("high") ? "high" : options[0];
-  });
-  expect(offered[0]).toEqual(["Allow: worker-test/other"]);
-  await selectModel(h.client, "other", (items) =>
-    items.find(
-      (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
-    ),
-  );
-  expect(JSON.parse(await readFile(h.config, "utf8"))).toEqual({
-    provider: "worker-test",
-    model: "other",
-    thinking: "high",
-    alternatives: [{ provider: "worker-test", model: "fake", thinking: "off" }],
-  });
+
+  await h.client.setModel("worker-test", "other");
   await h.ask(`refine-task:${first.id}`);
   expect(await h.toolJson("sub_message")).toMatchObject({ id: first.id });
   await h.ask(`wait:${first.id}`);
   const originalTokens = await assistantTokens(original);
   expect(originalTokens).toBeGreaterThan(0);
-  await h.ask(`finish:${first.id}`);
-  expect(await h.result()).toEqual([{ id: first.id, status: "accepted" }]);
+  await h.ask(`stop:${first.id}`);
+  expect(await h.toolJson("sub_control")).toMatchObject([
+    { id: first.id, status: "stopped" },
+  ]);
   await expect(access(original)).rejects.toMatchObject({ code: "ENOENT" });
-  const fresh = await h.start();
+
+  // Without a session scope, the previous model is no longer allowed for new tasks.
+  await h.ask("start");
+  expect(await h.lastTool("sub_task")).toMatchObject({
+    isError: true,
+    content: [{ text: expect.stringMatching(/not allowed/) }],
+  });
+
+  const fresh = await h.start(
+    `start-model:${JSON.stringify({ model: "worker-test/other", thinking: "high" })}`,
+  );
   expect(fresh.id).not.toBe(first.id);
   await h.ask(`wait:${fresh.id}`);
   const freshJournal = await h.journal();
   const freshTokens = await assistantTokens(freshJournal);
   expect(freshTokens).toBeGreaterThan(0);
-  await h.ask(`finish:${fresh.id}`);
-  expect(await h.result()).toEqual([{ id: fresh.id, status: "accepted" }]);
+  await h.ask(`stop:${fresh.id}`);
+  expect(await h.toolJson("sub_control")).toMatchObject([
+    { id: fresh.id, status: "stopped" },
+  ]);
   await expect(access(freshJournal)).rejects.toMatchObject({ code: "ENOENT" });
-  expect(await h.client.getState()).toMatchObject({
-    model: { id: "fake" },
-    thinkingLevel: "off",
-  });
+
   expect(
     (await readFile(join(h.cwd, "model-requests"), "utf8")).trim().split("\n"),
   ).toEqual([
@@ -245,10 +209,11 @@ test("changing the subagent model affects only new tasks, not the parent or a co
   const guidance = (await readFile(join(h.cwd, "parent-guidance"), "utf8"))
     .trim()
     .split("\n");
-  expect(guidance).toEqual([
-    expect.stringContaining("worker-test/fake:off"),
-    expect.stringContaining("worker-test/other:high"),
-  ]);
+  expect(guidance[0]).toContain("worker-test/fake");
+  expect(guidance[0]).not.toContain("worker-test/other");
+  expect(guidance.at(-1)).toContain("worker-test/other");
+  expect(guidance.at(-1)).not.toContain("worker-test/fake");
+
   // Count actual journal usage once across two tasks and a continuation.
   const childTokens = originalTokens + freshTokens;
   const parentTokens = (await h.client.getMessages()).reduce(
@@ -260,62 +225,72 @@ test("changing the subagent model affects only new tasks, not the parent or a co
   );
 }, 30000);
 
-test.each([
-  ["no selected model", { configured: false }, /\/sub:models/],
-  ["untrusted project", { trusted: false }, /trust/i],
-] as const)(
-  "%s prevents delegation",
-  async (_, options, diagnostic) => {
-    const h = await host(options);
-    await h.ask("start");
-    expect(await h.lastTool("sub_task")).toMatchObject({
-      isError: true,
-      content: [{ type: "text", text: expect.stringMatching(diagnostic) }],
-    });
-    await expect(readFile(h.marker)).rejects.toMatchObject({ code: "ENOENT" });
-  },
-  20000,
-);
-
-test("the parent can select an approved assignment but cannot revive a revoked one", async () => {
-  const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });
-  const alternate = "worker-test/other:high";
-  const request = `start-model:${alternate}`;
-  await selectModel(h.client, "", (items) => {
-    if (items.includes("high")) return "high";
-    expect(items).toEqual([
-      "Default model: worker-test/fake:off",
-      "Allow: worker-test/other",
-    ]);
-    return "Allow: worker-test/other";
-  });
-  const { id } = await h.start(request);
-  await h.ask(`wait:${id}`);
-  await selectModel(h.client, "", (items) =>
-    items.find(
-      (item) =>
-        item === `Also allowed: ${alternate}` || item.startsWith("Remove for"),
-    ),
-  );
-  await h.ask(request);
+test("untrusted project prevents delegation", async () => {
+  const h = await host({ trusted: false });
+  await h.ask("start");
   expect(await h.lastTool("sub_task")).toMatchObject({
     isError: true,
-    content: [{ text: expect.stringMatching(/not approved/) }],
+    content: [{ type: "text", text: expect.stringMatching(/trust/i) }],
   });
+  await expect(readFile(h.marker)).rejects.toMatchObject({ code: "ENOENT" });
+}, 20000);
+
+test("scoped models allow pinned and unpinned assignments without changing the parent", async () => {
+  const h = await host({
+    enabledModels: ["worker-test/fake:off", "worker-test/other"],
+    env: { WORKER_TEST_MODEL_TRACE: "1" },
+  });
+  const alternate = `start-model:${JSON.stringify({ model: "worker-test/other", thinking: "high" })}`;
+  const { id } = await h.start(alternate);
+  await h.ask(`wait:${id}`);
+
+  // Pinned thinking level on fake rejects other levels; unscoped model is rejected.
+  await h.ask(
+    `start-model:${JSON.stringify({ model: "worker-test/fake", thinking: "high" })}`,
+  );
+  expect(await h.lastTool("sub_task")).toMatchObject({
+    isError: true,
+    content: [{ text: expect.stringMatching(/Allowed: off/) }],
+  });
+  await h.ask(
+    `start-model:${JSON.stringify({ model: "worker-test/extra", thinking: "medium" })}`,
+  );
+  expect(await h.lastTool("sub_task")).toMatchObject({
+    isError: true,
+    content: [{ text: expect.stringMatching(/not allowed/) }],
+  });
+
   const guidance = (await readFile(join(h.cwd, "parent-guidance"), "utf8"))
     .trim()
     .split("\n");
-  expect(guidance[0]).toContain("worker-test/fake:off (default)");
-  expect(guidance[0]).toContain(alternate);
-  expect(guidance[1]).not.toContain(alternate);
+  expect(guidance[0]).toContain("worker-test/fake (off)");
+  expect(guidance[0]).toContain("worker-test/other (off/");
+  expect(guidance[0]).not.toContain("worker-test/extra");
 
   await h.ask(`refine-task:${id}`);
   await h.ask(`wait:${id}`);
   const fresh = await h.start();
   await h.ask(`wait:${fresh.id}`);
+  expect(await h.client.getState()).toMatchObject({
+    model: { id: "fake" },
+    thinkingLevel: "off",
+  });
+
+  // Switching the parent to an out-of-scope model allows it alongside scoped models.
+  await h.client.setModel("worker-test", "extra");
+  const outOfScope = await h.start(
+    `start-model:${JSON.stringify({ model: "worker-test/extra", thinking: "medium" })}`,
+  );
+  await h.ask(`wait:${outOfScope.id}`);
+
   expect(
     (await readFile(join(h.cwd, "model-requests"), "utf8")).trim().split("\n"),
-  ).toEqual([alternate, alternate, "worker-test/fake:off"]);
+  ).toEqual([
+    "worker-test/other:high",
+    "worker-test/other:high",
+    "worker-test/fake:off",
+    "worker-test/extra:medium",
+  ]);
 }, 30000);
 
 test("a new question interrupts a join but does not interrupt or repeat on later joins", async () => {
@@ -331,7 +306,7 @@ test("a new question interrupts a join but does not interrupt or repeat on later
   });
 
   await h.ask(`inspect:${asking},${slow}`);
-  expect(await h.result()).toMatchObject([
+  expect(await h.inspect()).toMatchObject([
     { ...question, status: "question", delivered: true },
     { id: slow, status: "active" },
   ]);
@@ -352,25 +327,25 @@ test("a new question interrupts a join but does not interrupt or repeat on later
   await h.ask(`refine-task:${asking}`);
   expect(await h.toolJson("sub_message")).toMatchObject({ id: asking });
   await h.ask(`wait:${asking}`);
-  await h.ask(`finish:${slow},${asking}`);
-  expect(await h.result()).toEqual([
-    { id: slow, status: "accepted" },
-    { id: asking, status: "accepted" },
+  await h.ask(`stop:${slow},${asking}`);
+  expect(await h.toolJson("sub_control")).toMatchObject([
+    { id: slow, status: "stopped" },
+    { id: asking, status: "stopped" },
   ]);
 }, 30000);
 
-test("finish cannot consume a question delivered by a wait in the same assistant message", async () => {
+test("stop cannot consume a question delivered by a wait in the same assistant message", async () => {
   const h = await host();
   const { id } = await h.start("question");
-  const events = await h.askAtTool(`wait-then-finish:${id}`, "sub_result", () =>
+  const events = await h.askAtTool(`wait-then-stop:${id}`, "sub_wait", () =>
     writeFile(join(h.cwd, "release-question"), ""),
   );
   const results = events.filter((e) => e.type === "tool_execution_end");
   expect(
     results.map(({ toolName, isError }) => ({ toolName, isError })),
   ).toEqual([
-    { toolName: "sub_result", isError: false },
-    { toolName: "sub_result", isError: true },
+    { toolName: "sub_wait", isError: false },
+    { toolName: "sub_control", isError: true },
   ]);
   expect(JSON.parse(results[0]!.result.content[0].text)).toEqual({
     states: ["question"],
@@ -381,9 +356,11 @@ test("finish cannot consume a question delivered by a wait in the same assistant
   await h.ask(`refine-task:${id}`);
   expect(await h.toolJson("sub_message")).toMatchObject({ id });
   await h.ask(`wait:${id}`);
-  expect(await h.result()).toMatchObject({ states: ["ready"] });
-  await h.ask(`finish:${id}`);
-  expect(await h.result()).toEqual([{ id, status: "accepted" }]);
+  expect(await h.wait()).toMatchObject({ states: ["ready"] });
+  await h.ask(`stop:${id}`);
+  expect(await h.toolJson("sub_control")).toMatchObject([
+    { id, status: "stopped" },
+  ]);
 }, 30000);
 
 test.each([
@@ -448,7 +425,7 @@ test.each([
   30000,
 );
 
-test("a new failure interrupts a join; explicit finish is atomic and retains the report until session replacement", async () => {
+test("a new failure interrupts a join; stopping removes tasks and retains the report until session replacement", async () => {
   const h = await host();
   const { id: gated } = await h.start("start-gated");
   const { id: failed } = await h.start("failure");
@@ -467,11 +444,8 @@ test("a new failure interrupts a join; explicit finish is atomic and retains the
   const [{ error, report }] = failure.updates;
   expect(error).not.toContain("END_OF_FAILURE_REPORT");
 
-  // Put the settled task first to catch partial removal.
-  await h.ask(`finish:${ids}`);
-  expect((await h.lastTool("sub_result")).isError).toBe(true);
   await h.ask(`wait:${ids}:0`);
-  expect(await h.result()).toEqual({
+  expect(await h.wait()).toEqual({
     states: ["failed", "active"],
     updates: [],
   });
@@ -482,18 +456,14 @@ test("a new failure interrupts a join; explicit finish is atomic and retains the
     updates: [{ id: gated, response: "fake response" }],
   });
 
-  for (const invalid of [`finish-with-wait:${ids}`, `finish:${ids}:0`]) {
-    await h.ask(invalid);
-    expect((await h.lastTool("sub_result")).isError).toBe(true);
-  }
-  await h.ask(`finish:${ids}`);
-  expect(await h.result()).toEqual([
-    { id: failed, status: "accepted" },
-    { id: gated, status: "accepted" },
+  await h.ask(`stop:${ids}`);
+  expect(await h.toolJson("sub_control")).toMatchObject([
+    { id: failed, status: "stopped" },
+    { id: gated, status: "stopped" },
   ]);
   for (const id of [failed, gated]) {
     await h.ask(`inspect:${id}`);
-    expect(await h.lastTool("sub_result")).toMatchObject({
+    expect(await h.lastTool("sub_inspect")).toMatchObject({
       isError: true,
       content: [{ type: "text", text: `Unknown task: ${id}` }],
     });
@@ -501,12 +471,12 @@ test("a new failure interrupts a join; explicit finish is atomic and retains the
 
   const page = `report:${report.id}:${report.bytes - 100}`;
   await h.ask(page);
-  expect((await h.lastTool("sub_result")).content).toEqual([
+  expect((await h.lastTool("sub_report")).content).toEqual([
     { type: "text", text: expect.stringContaining("END_OF_FAILURE_REPORT") },
   ]);
   await h.client.newSession();
   await h.ask(page);
-  expect((await h.lastTool("sub_result")).isError).toBe(true);
+  expect((await h.lastTool("sub_report")).isError).toBe(true);
 }, 30000);
 
 test("concurrent replies arrive once in the parent's already scheduled turn", async () => {
@@ -540,13 +510,13 @@ test("concurrent replies arrive once in the parent's already scheduled turn", as
 
 test("steering releases a waiting parent; its child still delivers its reply once", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const waiting = nextToolCall(h.client, "sub_result");
+  const waiting = nextToolCall(h.client, "sub_wait");
   await h.client.prompt("integration:read-via-wait");
   await waiting;
   const idle = h.client.waitForIdle(8000);
   expect(await h.client.steer("One more thing.")).toBe("queued");
   await idle;
-  expect(await h.result()).toEqual({ states: ["active"], updates: [] });
+  expect(await h.wait()).toEqual({ states: ["active"], updates: [] });
   await h.release();
   await vi.waitFor(
     async () => expect(await h.replies()).toHaveLength(1),
@@ -556,7 +526,7 @@ test("steering releases a waiting parent; its child still delivers its reply onc
 
 test("aborting the parent does not stop the child or let its reply restart the parent", async () => {
   const h = await host({ env: { WORKER_TEST_GATE: "1" } });
-  const waiting = nextToolCall(h.client, "sub_result");
+  const waiting = nextToolCall(h.client, "sub_wait");
   await h.client.prompt("integration:read-via-wait");
   await waiting;
   const child = await h.pid();
@@ -589,8 +559,10 @@ test("aborting the parent does not stop the child or let its reply restart the p
     expect((await h.client.getState()).isStreaming).toBe(false);
     expect(parentRuns).toBe(0);
     const { id } = await h.toolJson("sub_task");
-    await h.ask(`finish:${id}`);
-    expect(await h.result()).toEqual([{ id, status: "accepted" }]);
+    await h.ask(`stop:${id}`);
+    expect(await h.toolJson("sub_control")).toMatchObject([
+      { id, status: "stopped" },
+    ]);
     expect(await h.replies()).toHaveLength(1);
     expect(parentRuns).toBe(1);
   } finally {
@@ -605,7 +577,8 @@ test("stop never widens or partially applies an invalid selection", async () => 
   const { id: b } = await h.start("start-gated");
   const { id: c } = await h.start("start-gated");
   for (const invalid of [
-    { id: "" },
+    { ids: [] },
+    { all: true },
     { ids: [a], all: true },
     { ids: [a, "unknown"] },
   ])
@@ -616,7 +589,7 @@ test("stop never widens or partially applies an invalid selection", async () => 
       { id: a, status: "stopped" },
     ],
   });
-  expect((await stop({ all: true })).details).toMatchObject({
+  expect((await stop({ ids: [c] })).details).toMatchObject({
     tasks: [{ id: c, status: "stopped" }],
   });
 }, 30000);
@@ -655,7 +628,7 @@ test("/sub:stop aborts a joining parent and pauses running and queued tasks with
   try {
     const waiting = await h.askAtTool(
       `wait:${affected.join(",")}`,
-      "sub_result",
+      "sub_wait",
       async () => {
         expect(await h.client.prompt("/sub:stop")).toBe("handled");
       },
@@ -689,7 +662,7 @@ test("/sub:stop aborts a joining parent and pauses running and queued tasks with
   );
 
   await h.ask(`inspect:${[...affected, paused, ready].join(",")}`);
-  expect(await h.result()).toMatchObject([
+  expect(await h.inspect()).toMatchObject([
     ...[...affected, paused].map((id) => ({ id, status: "paused" })),
     { id: ready, status: "ready" },
   ]);
@@ -708,7 +681,7 @@ test("a correction during /sub:stop reaches the next turn before any restart", a
     h.client,
     (e) => e.type === "agent_settled" && !e.aborted,
   );
-  await h.askAtTool(`wait:${id}`, "sub_result", async () => {
+  await h.askAtTool(`wait:${id}`, "sub_wait", async () => {
     const stopping = h.client.prompt("/sub:stop");
     await vi.waitFor(() => access(join(h.cwd, "abort-in-flight")), 5000);
     expect(
@@ -790,7 +763,7 @@ test("session replacement stops a resumed worker and removes its journal directo
   const resumed = await h.pid();
   expect(resumed).not.toBe(child);
   await h.ask(`inspect:${other}`);
-  expect(await h.result()).toMatchObject([{ id: other, status: "paused" }]);
+  expect(await h.inspect()).toMatchObject([{ id: other, status: "paused" }]);
   expect(await h.client.newSession()).toMatchObject({ cancelled: false });
   expect(() => process.kill(resumed, 0)).toThrow();
   await expect(access(dirname(journal))).rejects.toMatchObject({

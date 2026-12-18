@@ -159,7 +159,7 @@ export default pi => {
   pi.registerTool({name:'protected_action',label:'Protected action',description:'Test permission boundary',parameters:Type.Object({}),
     async execute(_id,_args,_signal,_update,ctx) {
       const approved=await ctx.ui.confirm('Permission','Allow protected action?');
-      writeFileSync(${JSON.stringify(approval)},JSON.stringify({approved, canDelegate:pi.getActiveTools().includes('sub_task')}));
+      writeFileSync(${JSON.stringify(approval)},JSON.stringify({approved, canDelegate:pi.getActiveTools().some(t => t.startsWith('sub_'))}));
       if(approved) writeFileSync(${JSON.stringify(marker)},'must not happen');
       return {content:[{type:'text',text:approved?'approved':'denied'}],details:{approved}};
     }

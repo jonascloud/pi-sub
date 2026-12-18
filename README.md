@@ -18,38 +18,31 @@ Use `/reload` after installation or source changes.
 
 ## Models
 
-Open `/sub:models` and type part of a model or provider name to search. `/sub:models terra` opens the same list with a search already applied.
+Subagents use Pi's own model setup — there is no separate approval file or default subagent model:
 
-```text
-★ gpt-6.3-astra · high     Default · openai-codex
-✓ gpt-6.2-sol · medium     Allowed · openai-codex
-+ gpt-6.1-terra            openai-codex
-```
+- **Default (no scope configured):** Only your active session model is allowed, so delegation works out of the box without opening the full provider catalog.
+- **Multiple models:** Configure Pi's `/scoped-models`, `enabledModels` or `--models`. Every available scoped model — plus your active `/model` if you switched outside the scope — becomes available to new subagent tasks.
+- **Thinking levels:** Unless a scope pattern pins a thinking level (for example `openai-codex/gpt-6.2-sol:medium`), the parent chooses any level supported by that model per task.
 
-- **+** Select a model and its thinking level to allow it. The first approval becomes the default. Adding another keeps the existing default.
-- **✓** Select an allowed model to make it the default, change its thinking level, allow an additional level or remove it for new tasks.
-- **★** The default is used when the parent omits `model`. To remove it, approve a replacement first.
-
-Each confirmed change saves immediately. The terminal list stays open for more changes; Escape backs out of a choice or closes the list. RPC presents one edit per command. Changes affect new tasks, not queued work or follow-ups.
-
-The selection shows context size and Pi catalog prices per million input/output tokens, including longer-input tiers. These are estimates, not a spending limit or a bill. The parent sees only usable approvals. A cheaper model can cost more overall if the parent must redo the work.
-
-Model approvals are stored in the Pi profile's `pi-sub-model.json`. If a crash leaves a `pi-sub-model.json.tmp` file, close Pi before deleting the leftover `.tmp` file.
+The parent sees each allowed model with its allowed thinking levels, context size and Pi catalog prices per million input/output tokens, including longer-input tiers. These are estimates, not a spending limit or a bill. A cheaper model can cost more overall if the parent must redo the work. Changes to `/model` or `/scoped-models` affect new tasks only, not queued work or follow-ups.
 
 ## Parent tools
 
 | Tool | Purpose |
 | --- | --- |
-| `sub_task` | Start work with `prompt`, optional `description` and optional `model`. Returns the task ID and state immediately. |
+| `sub_task` | Start work with `prompt`, exact `model`, `thinking` and optional `description`. Returns the task ID and state immediately. |
 | `sub_message` | Send `{ id, message }` to the same session. A correction replaces active work after its process closes. |
-| `sub_result` | Inspect, wait, finish or read a report. |
-| `sub_control` | Pause, continue or stop explicit `ids` or `all: true`. Stop discards tasks without undoing their work. New outcomes that beat a stop remain available. |
+| `sub_wait` | Wait for selected `ids` with optional `timeout` (default 30s). Returns ordered `states` and only new `updates`. |
+| `sub_inspect` | Inspect current snapshots for selected `ids` without waiting, including previously delivered replies. |
+| `sub_report` | Page a cached report by `report` ID, optional UTF-8 byte `offset` and `limit`. |
+| `sub_control` | Pause, continue or stop explicit `ids`. Stop discards tasks without undoing their work. New outcomes that beat a stop remain available. |
 
-Omit `model` for the default. To choose another assignment, use its exact approved `provider/model:thinking` label. There is no fuzzy matching or automatic fallback. For example, if you have approved this choice:
+Every `sub_task` call specifies an exact allowed `provider/model` and an allowed `thinking` level. There is no default model, fuzzy matching or automatic fallback. For example:
 
 ```js
 sub_task({
-  model: "openai-codex/gpt-6.1-terra:medium",
+  model: "openai-codex/gpt-6.1-terra",
+  thinking: "medium",
   description: "Audit north rollout",
   prompt: "Read north.log. Return the last two LIVE records verbatim, with line numbers."
 })
@@ -60,20 +53,20 @@ Delegate a coherent question when the findings matter more than the investigatio
 Start tasks and carry on with independent work. Replies arrive automatically at a safe turn boundary or wake an idle parent. If the next decision depends on outstanding work, wait for just those tasks:
 
 ```js
-sub_result({ ids: [a, b], wait: true })
+sub_wait({ ids: [a, b] })
 // { states: ["question", "active"],
 //   updates: [{ id: a, response: "NEEDS_INPUT: Which API version?" }] }
 
 // On the next model turn:
 sub_message({ id: a, message: "Use v2." })
-sub_result({ ids: [a, b], wait: true })
+sub_wait({ ids: [a, b] })
 ```
 
-**Wait** returns one state per ID in order and only new outcomes in `updates`. A group normally waits until every child replies or fails. A new failure or blocking question from a selected child returns the group early. Children signal a blocking question by starting their final reply with `NEEDS_INPUT:`. A delivered question remains a `question` until superseded, but does not interrupt another wait. A task pause, user steering or the shared `timeout` (default 30 seconds) also releases the wait.
+**Wait** (`sub_wait`) returns one state per ID in order and only new outcomes in `updates`. A group normally waits until every child replies or fails. A new failure or blocking question from a selected child returns the group early. Children signal a blocking question by starting their final reply with `NEEDS_INPUT:`. A delivered question remains a `question` until superseded, but does not interrupt another wait. A task pause, user steering or the shared `timeout` (default 30 seconds) also releases the wait.
 
-**Inspect** with `sub_result({ ids: [a, b] })` to see current snapshots, including previously delivered replies. A tool return counts as delivery, just like an automatic message. Neither closes the conversation. Use distinct IDs, including for a single task (`[a]`). Unknown or removed IDs are errors.
+**Inspect** with `sub_inspect({ ids: [a, b] })` to see current snapshots, including previously delivered replies. A tool return counts as delivery, just like an automatic message. Neither closes the conversation. Use distinct IDs, including for a single task (`[a]`). Unknown or removed IDs are errors.
 
-**Finish** with `sub_result({ ids: [a, b], finish: true })` only to give up further contact. This is optional, never combined with waiting, and succeeds for the whole group or none. Each current outcome must have been delivered before this model turn. A successful finish confirms IDs and acceptance without repeating the replies.
+**Control** with `sub_control({ ids: [a, b], action })` to `pause`, `continue` or `stop` selected tasks. Stopping a settled task requires its outcome to have been delivered before this model turn and discards the task and its journal without undoing work. No cleanup call is required when you simply want to keep results.
 
 **Follow up** with `sub_message({ id, message })` for new reasoning or changes. Reuse the task that knows the area; include any decisions or changes it has not seen. The parent can redirect queued or active work and resume paused work. If a reply or failure arrives after the parent planned the message, the message is rejected. All calls in one assistant response share a decision: observing a new outcome and replacing or removing it requires two turns, even when Pi executes the calls sequentially.
 
@@ -85,7 +78,7 @@ Use the task ID to revisit an answer without starting an execution. Each task re
 
 An oversized handoff (over 8 KiB) includes a summary and a report for the original batch. Look for new questions and failures in `attention`, then findings in `answers`. An explicit inspection can also show `previous` results; a wait never repeats them. Compare each array with its count (`attentionCount`, `answerCount`, `previousCount`) for omissions. A stored wait preserves the ordered `states` and new `updates`.
 
-Page with `sub_result({ report: id, offset: 0, limit: 4096 })`. Offsets are zero-based UTF-8 byte boundaries. Pages contain plain text and the next offset. Limits are 4–4096 bytes (default 4096).
+Page with `sub_report({ report: id, offset: 0, limit: 4096 })`. Offsets are zero-based UTF-8 byte boundaries. Pages contain plain text and the next offset. Limits are 4–4096 bytes (default 4096).
 
 Reports survive task removal, not cache eviction or runtime teardown. The parent keeps 16 MiB of UTF-8 payloads in FIFO order. Reads do not refresh entries. Temporary files protect fresh reports through the parent's next turn and hold oversized reports. An expired reference returns “Report no longer available”. Preserve material findings before eviction, session change or reload. See [report lifetime](docs/decisions/0007-bounded-report-cache.md).
 
@@ -116,11 +109,11 @@ The clock shows minutes and seconds, then hours and minutes (`1h08`). Grouped re
 
 The widget above the editor shows queued, active and paused work and outcomes awaiting delivery. Delivered conversations fold into a count and remain available by ID until explicitly closed or the runtime ends; the summary shows native `↑input ↓output` tokens of all subagents.
 
-Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of acceptance. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
+Usage is read from each child's saved journal after every execution and charged to the parent session with the next subagent tool result, independent of task removal. Pi offers extensions no other way into session totals, so work confirmed after a session's last subagent tool result is missing from them.
 
 ## Boundaries
 
-- Model approvals apply to Pi catalog selections, not to the underlying infrastructure of a provider or virtual model. Approve only providers and routers you trust.
+- Model selection applies to Pi catalog entries, not to the underlying infrastructure of a provider or virtual model. Scope and select only providers and routers you trust.
 - Children load normal Pi resources from the same profile and working directory, including `AGENTS.md` and project context, but not the parent's conversation, runtime-only registrations or tool filters. The delegation tools are excluded to prevent recursion.
 - `--approve` conveys project trust, **not** approval of individual tools. Children have no interactive UI: `confirm` returns `false` and other dialogs return `undefined`. The parent model cannot grant human authorization.
 - Separate processes are not a filesystem sandbox. Interruption and replay do not guarantee exactly-once external effects.

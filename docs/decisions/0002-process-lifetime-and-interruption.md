@@ -10,7 +10,7 @@ A subagent is an assignment with one native Pi session. Each execution is a fres
 queued -- admission --> active -- process exit --------------------> outcome
    |                      |                                             |
    | pause                | pause + process exit                        +-- message --> queued
-   v                      v                                             +-- accept or stop --> removed
+   v                      v                                             +-- stop --> removed
  paused <-----------------+
    +-- continue or message --> queued
 
@@ -27,19 +27,19 @@ Aborting the parent stops the parent. Its children are separate work and keep ru
 
 An aborted parent stays stopped. Replies and failures that arrive while it is idle post into the conversation without waking it, so the user sees them immediately and they precede the next prompt in order. Automatic wake resumes on the next interactive or RPC input.
 
-The control tool takes an explicit selection of task IDs or `all: true`; an omitted target never means all. Resolve the whole selection before changing any task. Pausing requests native SIGTERM shutdown, escalates to SIGKILL on a bounded deadline and awaits exit.
+The control tool takes an explicit selection of task IDs (`ids`). Resolve the whole selection before changing any task. Pausing requests native SIGTERM shutdown, escalates to SIGKILL on a bounded deadline and awaits exit.
 
 The user has one emergency command, `/sub:stop`. Stop execution, not the sessions. Pause all active and queued tasks as one selection before any process can exit and admit more work. Interrupt the parent so its current plan cannot undo the stop. Wait for parent settlement and worker exit before accepting a new instruction. Report the newly paused IDs and any final outcomes to the next turn without waking the parent.
 
 The parent owns subsequent decisions. One task pause suffices regardless of who initiated it. A message resumes its session with a correction; an explicit continue without pending instructions supplies a generic continuation prompt. This synthetic prompt is never an instruction to replay. New assignments can start immediately. There is no global release that could resume an unrelated task or outrun a correction.
 
-Retaining an outcome requires no acknowledgement or cleanup call. Delivery never removes the task. Queueing a follow-up supersedes the previous reply immediately, even when no execution slot is free. A new execution produces a fresh report ID ([0007](0007-bounded-report-cache.md)). The parent may replace or discard an outcome only on a later turn than delivery ([0003](0003-messages-not-child-ui.md)). Acceptance requires every selected task to have such an outcome.
+Retaining an outcome requires no acknowledgement or cleanup call. Delivery never removes the task. Queueing a follow-up supersedes the previous reply immediately, even when no execution slot is free. A new execution produces a fresh report ID ([0007](0007-bounded-report-cache.md)). The parent may replace or discard an outcome only on a later turn than delivery ([0003](0003-messages-not-child-ui.md)).
 
-A parent stop can also cancel active work. If the journal shows a final answer or failure instead of an interruption, keep that task and return its outcome alongside the cancellations. Acceptance and completed stops remove live tasks and unlink their journals after final capture; cached reports survive until eviction or runtime teardown. There are no idempotent task receipts.
+A parent stop can cancel active work or discard settled tasks. If the journal shows a final answer or failure instead of an interruption, keep that task and return its outcome alongside the cancellations. Completed stops remove live tasks and unlink their journals after final capture; cached reports survive until eviction or runtime teardown. There are no idempotent task receipts.
 
 Keep all continuable conversations addressable by ID. Admission, automatic delivery and widget rendering use only the live subset: queued, active or paused work and outstanding deliveries. Delivery folds a task out of this set, not out of the session. A follow-up brings it back. Maintain token totals as counts change, rather than replaying dormant sessions. There is no implicit expiry or total journal quota.
 
-After every execution, read final saved native entries, including late shutdown usage. Replace the task's cumulative usage snapshot; never add successive snapshots of the same journal. If final usage cannot be read, retain the confirmed pre-execution snapshot. Charge the growth of each confirmed snapshot once, independent of acceptance: delivered replies need no acceptance, so tying usage to task removal would leave most work uncharged. Pi exposes parent usage only through tool results, so charged usage waits for the next subagent tool result. Confirmed usage outlives task removal. Shutdown, reload and session replacement terminate owned executions without model-managed collection, then dispose of the report cache and the temporary workspace. Reopening parent history does not restore tasks or artifacts. Already-delivered text remains ordinary conversation history, and project changes are untouched. Hard crashes may leave temporary files; no background collector is introduced.
+After every execution, read final saved native entries, including late shutdown usage. Replace the task's cumulative usage snapshot; never add successive snapshots of the same journal. If final usage cannot be read, retain the confirmed pre-execution snapshot. Charge the growth of each confirmed snapshot once, independent of task removal: delivered replies need no cleanup, so tying usage to task removal would leave most work uncharged. Pi exposes parent usage only through tool results, so charged usage waits for the next subagent tool result. Confirmed usage outlives task removal. Shutdown, reload and session replacement terminate owned executions without model-managed collection, then dispose of the report cache and the temporary workspace. Reopening parent history does not restore tasks or artifacts. Already-delivered text remains ordinary conversation history, and project changes are untouched. Hard crashes may leave temporary files; no background collector is introduced.
 
 ## Native boundaries
 

@@ -1,229 +1,188 @@
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  initTheme,
-  type KeybindingsManager,
-  type ExtensionCommandContext,
-  type Theme,
+import { expect, test } from "vitest";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type {
+  ExtensionContext,
+  ScopedModel,
 } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import { configureModels, modelGuidance, resolveModel } from "../src/models.ts";
+import { modelGuidance, resolveModel } from "../src/models.ts";
 
-const saved = { provider: "p", model: "vendor/small", thinking: "off" };
-const large = { provider: "p", model: "large", thinking: "high" };
-let profile: string;
-const config = () => join(profile, "pi-sub-model.json");
-beforeEach(() => {
-  profile = mkdtempSync(join(tmpdir(), "pi-sub-model-"));
-  vi.stubEnv("PI_CODING_AGENT_DIR", profile);
-});
-afterEach(() => {
-  vi.unstubAllEnvs();
-  rmSync(profile, { recursive: true, force: true });
-});
+const small = {
+  provider: "p",
+  id: "vendor/small:free",
+  reasoning: false,
+} as unknown as Model<Api>;
 
-function context(ui: Partial<ExtensionCommandContext["ui"]> = {}) {
+const large = {
+  provider: "p",
+  id: "large",
+  reasoning: true,
+  contextWindow: 500000,
+  cost: {
+    input: 1,
+    output: 5,
+    tiers: [{ inputTokensAbove: 272000, input: 2, output: 7.5 }],
+  },
+} as unknown as Model<Api>;
+
+const extra = {
+  provider: "other",
+  id: "expensive",
+  reasoning: true,
+  contextWindow: 200000,
+  cost: { input: 10, output: 50 },
+} as unknown as Model<Api>;
+
+function context({
+  available = [small, large, extra],
+  model,
+  scopedModels = [],
+}: {
+  available?: Model<Api>[];
+  model?: Model<Api>;
+  scopedModels?: ScopedModel[];
+} = {}) {
   return {
-    hasUI: true,
-    modelRegistry: {
-      getAvailable: () => [
-        { provider: "p", id: "vendor/small", reasoning: false },
-        {
-          provider: "p",
-          id: "large",
-          reasoning: true,
-          contextWindow: 500000,
-          cost: {
-            input: 1,
-            output: 5,
-            tiers: [{ inputTokensAbove: 272000, input: 2, output: 7.5 }],
-          },
-        },
-      ],
-    },
-    ui: { notify: () => {}, ...ui },
-  } as unknown as ExtensionCommandContext;
+    model,
+    scopedModels,
+    modelRegistry: { getAvailable: () => available },
+  } as unknown as ExtensionContext;
 }
 
-test.each([
-  ["invalid JSON", "{"],
-  ["incomplete choice", JSON.stringify({ provider: "p", model: "large" })],
-  ["duplicate choice", JSON.stringify({ ...saved, alternatives: [saved] })],
-  ["invalid alternative", JSON.stringify({ ...saved, alternatives: [{}] })],
-  ["invalid list", JSON.stringify({ ...saved, alternatives: large })],
-  [
-    "same model ID under the wrong provider",
-    JSON.stringify({ ...saved, provider: "other" }),
-  ],
-  ["unavailable model", JSON.stringify({ ...saved, model: "missing" })],
-  ["unsupported thinking", JSON.stringify({ ...saved, thinking: "high" })],
-])("rejects %s instead of substituting an available execution", (_, data) => {
-  writeFileSync(config(), data);
-  expect(() => resolveModel(context())).toThrow(/\/sub:models/);
-});
-
-test("only exact approved assignments are selectable and priced, including the default", () => {
-  const ctx = context();
-  writeFileSync(config(), JSON.stringify({ ...saved, alternatives: [large] }));
-  expect(modelGuidance(ctx)).toContain(
-    "p/large:high — 500k context, 1/5, >272k: 2/7.5",
-  );
-  expect(modelGuidance(ctx)).toContain(
-    "p/vendor/small:off (default) — ? context, ?",
-  );
-  expect(resolveModel(ctx, "p/vendor/small:off")).toEqual(resolveModel(ctx));
-  expect(resolveModel(ctx, "p/large:high")).toEqual(large);
-  for (const name of [
-    "large",
-    "p/large",
-    "other/large:high",
-    "p/large:off",
-    "P/large:high",
-    " p/large:high",
-    "",
-  ])
-    expect(() => resolveModel(ctx, name)).toThrow(/not approved/);
-});
-
-test("unusable approvals stay out of guidance without falling back or blocking other choices", () => {
-  const ctx = context();
-  writeFileSync(
-    config(),
-    JSON.stringify({
-      ...saved,
-      thinking: "high",
-      alternatives: [large, { ...saved, model: "missing" }],
-    }),
-  );
+test("unscoped session allows only the active session model, not the full catalog", () => {
+  const ctx = context({ model: large });
   const guidance = modelGuidance(ctx);
-  expect(guidance).toContain("Default unavailable");
-  expect(guidance).toContain("p/large:high");
-  expect(guidance).not.toMatch(/missing|vendor/);
-  expect(() => resolveModel(ctx)).toThrow(/unsupported/);
-  expect(() => resolveModel(ctx, "p/missing:off")).toThrow(/unavailable/);
-  expect(resolveModel(ctx, "p/large:high")).toEqual(large);
-});
+  expect(guidance).toContain(
+    "p/large (off/minimal/low/medium/high) — 500k context, 1/5, >272k: 2/7.5",
+  );
+  expect(guidance).not.toContain("small");
+  expect(guidance).not.toContain("expensive");
 
-test("one terminal visit can search, allow, change thinking and promote without losing the default", async () => {
-  initTheme("dark");
-  writeFileSync(config(), JSON.stringify(saved));
-  const keys = getKeybindings() as KeybindingsManager;
-  const theme = {
-    bold: (t: string) => t,
-    fg: (_color: string, t: string) => t,
-  } as Theme;
-  const screens: string[] = [];
-  const actions = [
-    "high",
-    "Change thinking to medium",
-    "Make default (keep both)",
-  ];
-  const ctx = context({
-    select: async (_title, items) => {
-      const action = actions.shift();
-      expect(items).toContain(action);
-      return action;
-    },
-    custom: async (factory) => {
-      const tui = { requestRender: vi.fn() } as unknown as TUI;
-      return new Promise((resolve) => {
-        const component = factory(tui, theme, keys, resolve);
-        if ("then" in component) throw new Error("Expected synchronous menu");
-        if (!screens.length)
-          for (const key of "large") component.handleInput!(key);
-        screens.push(component.render(90).join("\n"));
-        expect(
-          component.render(24).every((line) => visibleWidth(line) <= 24),
-        ).toBe(true);
-        component.handleInput!(screens.length > 3 ? "\x1b" : "\r");
-      });
-    },
-  });
-  await configureModels("", { ...ctx, mode: "tui" });
-  expect(screens[0]).toContain("Allow: p/large");
-  expect(screens[0]).not.toContain("vendor/small");
-  expect(screens[1]).toContain("Also allowed: p/large:high");
-  expect(screens[2]).toContain("Also allowed: p/large:medium");
-  expect(screens[3]).toContain("Default model: p/large:medium");
-  expect(resolveModel(ctx)).toEqual({
-    ...large,
+  expect(resolveModel(ctx, "p/large", "medium")).toEqual({
+    provider: "p",
+    model: "large",
     thinking: "medium",
   });
-  expect(resolveModel(ctx, "p/vendor/small:off")).toEqual(saved);
-  expect(() => resolveModel(ctx, "p/large:high")).toThrow(/not approved/);
-});
-
-test("additional thinking levels are distinct approvals and removing the default requires a successor", async () => {
-  writeFileSync(config(), JSON.stringify(large));
-  const actions = [
-    "Default model: p/large:high",
-    "Allow another thinking level…",
-    "medium",
-    "Default model: p/large:high",
-    "Remove for new tasks",
-    undefined,
-    "Default model: p/large:high",
-    "Remove for new tasks",
-    "p/large:medium",
-  ];
-  const ctx = context({
-    select: async (_title, items) => {
-      const next = actions.shift();
-      if (next) expect(items).toContain(next);
-      return next;
-    },
-  });
-  await configureModels("", ctx);
-  expect(resolveModel(ctx, "p/large:medium").thinking).toBe("medium");
-  await configureModels("", ctx);
-  expect(resolveModel(ctx)).toEqual(large);
-  await configureModels("", ctx);
-  expect(resolveModel(ctx).thinking).toBe("medium");
-  expect(() => resolveModel(ctx, "p/large:high")).toThrow(/not approved/);
-});
-
-test("a competing writer cannot overwrite or remove an in-progress approval change", async () => {
-  writeFileSync(config(), JSON.stringify(saved));
-  const pending = config() + ".tmp";
-  writeFileSync(pending, "in progress");
-  const ctx = context({
-    select: async (_title, items) =>
-      items.includes("high") ? "high" : "Allow: p/large",
-  });
-  await expect(configureModels("large", ctx)).rejects.toMatchObject({
-    code: "EEXIST",
-  });
-  expect(readFileSync(pending, "utf8")).toBe("in progress");
-  expect(resolveModel(ctx)).toEqual(saved);
-});
-
-test("a stale dialog cannot restore a revoked model", async () => {
-  writeFileSync(config(), JSON.stringify({ ...saved, alternatives: [large] }));
-  const ctx = context({
-    select: async (_title, items) => {
-      writeFileSync(config(), JSON.stringify(saved));
-      return items.find(
-        (i) => i.startsWith("Also allowed") || i.startsWith("Make default"),
-      );
-    },
-  });
-  await expect(configureModels("", ctx)).rejects.toThrow(/changed/);
-  expect(() => resolveModel(ctx, "p/large:high")).toThrow(/not approved/);
-});
-
-test("cancelling the thinking choice does not partially save the selected model", async () => {
-  writeFileSync(config(), JSON.stringify(saved));
-  const select = vi
-    .fn<ExtensionCommandContext["ui"]["select"]>()
-    .mockResolvedValueOnce("Allow: p/large")
-    .mockResolvedValueOnce(undefined);
-  const ctx = context({ select });
-  await configureModels("large", ctx);
-  expect(select).toHaveBeenLastCalledWith(
-    "Allow p/large · thinking",
-    expect.arrayContaining(["high"]),
+  expect(() => resolveModel(ctx, "other/expensive", "high")).toThrow(
+    /not allowed/,
   );
-  expect(resolveModel(ctx)).toEqual(saved);
+  expect(() => resolveModel(ctx, "p/large", "xhigh")).toThrow(
+    /Allowed: off, minimal, low, medium, high/,
+  );
+});
+
+test("scoped models combine pinned and unpinned levels and include an active out-of-scope model", () => {
+  const ctx = context({
+    model: extra,
+    scopedModels: [
+      { model: small },
+      { model: large, thinkingLevel: "low" },
+      { model: large, thinkingLevel: "high" },
+    ],
+  });
+  const guidance = modelGuidance(ctx);
+  expect(guidance).toContain("p/vendor/small:free (off) — ? context, ?");
+  expect(guidance).toContain(
+    "p/large (low/high) — 500k context, 1/5, >272k: 2/7.5",
+  );
+  expect(guidance).toContain(
+    "other/expensive (off/minimal/low/medium/high) — 200k context, 10/50",
+  );
+
+  expect(resolveModel(ctx, "p/vendor/small:free", "off")).toEqual({
+    provider: "p",
+    model: "vendor/small:free",
+    thinking: "off",
+  });
+  expect(resolveModel(ctx, "p/large", "low")).toEqual({
+    provider: "p",
+    model: "large",
+    thinking: "low",
+  });
+  expect(resolveModel(ctx, "p/large", "high")).toEqual({
+    provider: "p",
+    model: "large",
+    thinking: "high",
+  });
+  expect(resolveModel(ctx, "other/expensive", "medium")).toEqual({
+    provider: "other",
+    model: "expensive",
+    thinking: "medium",
+  });
+  expect(() => resolveModel(ctx, "p/large", "medium")).toThrow(
+    /Allowed: low, high/,
+  );
+
+  for (const name of [
+    "large",
+    "p/large:high",
+    "other/large",
+    "P/large",
+    " p/large",
+    "",
+  ])
+    expect(() => resolveModel(ctx, name, "high")).toThrow(/not allowed/);
+});
+
+test("active session model never widens a pinned scoped entry or overrides unsupported pins", () => {
+  const pinnedCtx = context({
+    model: large,
+    scopedModels: [{ model: large, thinkingLevel: "medium" }],
+  });
+  expect(modelGuidance(pinnedCtx)).toContain("p/large (medium)");
+  expect(() => resolveModel(pinnedCtx, "p/large", "high")).toThrow(
+    /Allowed: medium/,
+  );
+
+  const unsupportedPin = context({
+    model: small,
+    scopedModels: [
+      { model: small, thinkingLevel: "high" as ThinkingLevel },
+      { model: large, thinkingLevel: "high" },
+    ],
+  });
+  const guidance = modelGuidance(unsupportedPin);
+  expect(guidance).not.toContain("small");
+  expect(guidance).toContain("p/large (high)");
+  expect(() =>
+    resolveModel(unsupportedPin, "p/vendor/small:free", "off"),
+  ).toThrow(/not allowed/);
+});
+
+test("unavailable models are excluded and an empty usable set fails clearly", () => {
+  const missing = {
+    provider: "p",
+    id: "missing",
+    reasoning: false,
+  } as unknown as Model<Api>;
+
+  const partial = context({
+    available: [large],
+    model: missing,
+    scopedModels: [{ model: missing }, { model: large }],
+  });
+  expect(modelGuidance(partial)).not.toContain("missing");
+  expect(() => resolveModel(partial, "p/missing", "off")).toThrow(
+    /not allowed/,
+  );
+  expect(resolveModel(partial, "p/large", "high")).toEqual({
+    provider: "p",
+    model: "large",
+    thinking: "high",
+  });
+
+  for (const empty of [
+    context({ model: undefined, scopedModels: [] }),
+    context({ available: [], model: large, scopedModels: [{ model: large }] }),
+    context({
+      available: [small],
+      model: small,
+      scopedModels: [{ model: small, thinkingLevel: "high" as ThinkingLevel }],
+    }),
+  ]) {
+    expect(() => modelGuidance(empty)).toThrow(/\/model or \/scoped-models/);
+    expect(() => resolveModel(empty, "p/large", "high")).toThrow(
+      /\/model or \/scoped-models/,
+    );
+  }
 });

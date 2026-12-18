@@ -11,7 +11,7 @@ const theme = {
 } as Parameters<MessageRenderer>[2];
 const hint = () => "";
 const options = { outputPad: 0, keyText: hint, keyHint: hint };
-const renderResult = taskToolRenderers("sub_result").renderResult!;
+const renderResult = taskToolRenderers("sub_inspect").renderResult!;
 const toolView = (
   result: Parameters<typeof renderResult>[0],
   expanded = false,
@@ -244,23 +244,47 @@ test("requests distinguish same-runtime tasks and name one result action", () =>
   const call = (
     tool: Parameters<typeof taskToolRenderers>[0],
     args: object,
+    options: { expanded?: boolean; isError?: boolean } = {},
   ) => {
     const renderCall = taskToolRenderers(tool).renderCall!;
-    return renderCall(args, theme, { outputPad: 0 } as Parameters<
-      typeof renderCall
-    >[2]).render(160)[0];
+    return renderCall(args, theme, {
+      outputPad: 0,
+      ...options,
+    } as Parameters<typeof renderCall>[2]).render(160)[0];
   };
-  expect(call("sub_task", { description: "Check", model: "p/small:off" })).toBe(
-    "Delegate · Check",
-  );
+  expect(
+    call("sub_task", {
+      description: "Check",
+      model: "p/small",
+      thinking: "off",
+    }),
+  ).toBe("Delegate · Check");
+  expect(
+    call(
+      "sub_task",
+      { description: "Check", model: "p/small", thinking: "off" },
+      { expanded: true },
+    ).trimEnd(),
+  ).toBe("Delegate · Check · p/small:off");
+  expect(
+    call(
+      "sub_task",
+      { description: "Check", model: "p/small", thinking: "  " },
+      { isError: true },
+    ).trimEnd(),
+  ).toBe("Delegate · Check · p/small");
+  expect(
+    call(
+      "sub_task",
+      { description: "Check", model: "p/small:off" },
+      { expanded: true },
+    ).trimEnd(),
+  ).toBe("Delegate · Check · p/small:off");
   expect(call("sub_message", { id: first })).toBe("Message · #1");
   expect(call("sub_message", { id: second })).toBe("Message · #2");
-  expect(call("sub_result", { ids: [first, second], wait: true })).toBe(
-    "Wait for · #1, #2",
-  );
-  expect(call("sub_result", { ids: [second], finish: true })).toBe(
-    "Accept · #2",
-  );
+  expect(call("sub_wait", { ids: [first, second] })).toBe("Wait for · #1, #2");
+  expect(call("sub_inspect", { ids: [second] })).toBe("Inspect · #2");
+  expect(call("sub_report", { report: "r123" })).toBe("Read report · r123");
   expect(call("sub_control", { ids: [first], action: "pause" })).toBe(
     "Pause · #1",
   );

@@ -102,7 +102,6 @@ function commandResult(task: TaskView) {
 
 function taskReport(task: TaskView) {
   const { id, status, report } = task;
-  if (status === "accepted") return { id, status };
   if (status === "stopped") return { id, status, report, error: task.error };
   return { ...snapshot(task), report, delivered: task.delivered || undefined };
 }
@@ -119,7 +118,7 @@ function taskDetails(task: TaskView) {
     toolUses: task.toolUses,
     tokens: task.tokens,
     elapsedMs: task.elapsedMs,
-    preview: oneLine(task.response),
+    preview: isSettled(task.status) ? oneLine(task.response) : "",
     error:
       task.error === undefined ? undefined : oneLine(task.error, ERROR_BYTES),
     unsent: task.unsent,
@@ -134,21 +133,27 @@ export function countStatuses(tasks: readonly Pick<TaskView, "status">[]) {
   return counts;
 }
 
-/** Bound the whole handoff. Keep any report this envelope refers to readable on delivery. */
-function envelope(
+/** Bound a handoff. Keep any report this envelope refers to readable on delivery. */
+function spill(
   text: string,
   store: ReportStore,
-  summary: string,
   tasks: readonly TaskView[] = [],
 ) {
-  if (Buffer.byteLength(text) <= ENVELOPE_BYTES)
-    return { content: text, report: undefined };
+  if (Buffer.byteLength(text) <= ENVELOPE_BYTES) return undefined;
   const references = new Set(
     tasks.flatMap((task) => (task.report ? [task.report.id] : [])),
   );
   const report = store.put(text, { references, pending: true });
   store.releaseAfterDecision(report.id);
-  return { content: JSON.stringify({ summary, report }), report };
+  return report;
+}
+
+function envelope(text: string, store: ReportStore, summary: string) {
+  const report = spill(text, store);
+  return {
+    content: report ? JSON.stringify({ summary, report }) : text,
+    report,
+  };
 }
 
 /** Stable priority for previews only. Never reorder the underlying handoff. */
@@ -248,20 +253,27 @@ function taskHandoff(
   tasks: readonly TaskView[],
   store: ReportStore,
   label: string,
-  inspect = false,
+  mode: "inspect" | "wait" | "automatic" = "automatic",
 ) {
   const statusCounts = countStatuses(tasks);
   const states = Object.entries(statusCounts).map(
     ([status, count]) => `${count} ${status}`,
   );
   const summary = `${tasks.length} ${label}${states.length ? "; " + states.join(", ") : ""}.`;
-  const { content, report } = envelope(text, store, summary, tasks);
-  const previews = previewRows(tasks, inspect);
+  const referenced = mode === "wait" ? tasks.filter(isUpdate) : tasks;
+  const report = spill(text, store, referenced);
+  const previews = previewRows(tasks, mode === "inspect");
   const { shown } = previews;
   return {
-    content: report ? batchPreview(summary, report, previews) : content,
+    content: report ? batchPreview(summary, report, previews) : text,
     details: {
-      tasks: shown.map(taskDetails),
+      tasks: shown.map((task) =>
+        taskDetails(
+          mode === "wait" && !isUpdate(task)
+            ? { ...task, response: "", error: undefined, report: undefined }
+            : task,
+        ),
+      ),
       ...(report ? { report } : {}),
       ...(shown.length < tasks.length
         ? { count: tasks.length, statusCounts }
@@ -271,37 +283,33 @@ function taskHandoff(
 }
 
 /** A join always shows the whole selection, but delivers only unseen outcomes.
- * Freeze this projection before paging or acknowledging any of its entries. */
+ * Freeze this projection before paging or delivering any of its entries. */
 export function prepareToolResult(
   value: TaskView | TaskView[],
   store: ReportStore,
   mode: "inspect" | "wait" = "inspect",
 ) {
   const tasks = Array.isArray(value) ? value : [value];
-  const shown = tasks.map((t) =>
-    t.status === "accepted" || (mode === "wait" && !isUpdate(t))
-      ? { ...t, response: "", error: undefined, report: undefined }
-      : t,
-  );
+  const updates = mode === "wait" ? tasks.filter(isUpdate) : tasks;
   const payload =
     mode === "wait"
       ? {
-          states: shown.map((t) => t.status),
-          updates: shown.filter(isUpdate).map((task) => update(task)),
+          states: tasks.map((t) => t.status),
+          updates: updates.map((task) => update(task)),
         }
       : Array.isArray(value)
-        ? shown.map(taskReport)
+        ? tasks.map(taskReport)
         : commandResult(value);
   const { content, details } = taskHandoff(
     JSON.stringify(payload),
-    shown,
+    tasks,
     store,
     "subagent task results",
-    mode === "inspect",
+    mode,
   );
   return {
     result: { content: [{ type: "text" as const, text: content }], details },
-    handoff: shown,
+    handoff: updates,
   };
 }
 
@@ -482,7 +490,7 @@ export function readReport(
   const next =
     page.next === undefined
       ? "End of report."
-      : `Next: sub_result({ report: "${id}", offset: ${page.next} })`;
+      : `Next: sub_report({ report: "${id}", offset: ${page.next} })`;
   return {
     content: [
       {

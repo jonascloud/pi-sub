@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Coordinator, type TaskView } from "./src/coordinator.ts";
-import { configureModels, modelGuidance, resolveModel } from "./src/models.ts";
+import { modelGuidance, resolveModel } from "./src/models.ts";
 import {
   errorResult,
   readReport,
@@ -30,7 +30,7 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 });
 
 /** One stable instruction section; replies carry observations, not a manual. */
-const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Preserve quality first. Delegate to keep bulky working context out of this conversation or reduce total inference cost, including verification and rework. Use direct tools for cheap checks. Choose an approved model suited to the judgment required: ask for exact evidence when extraction suffices, stronger reasoning for ambiguous decisions. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
+const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Preserve quality first. Delegate to keep bulky working context out of this conversation or reduce total inference cost, including verification and rework. Use direct tools for cheap checks. Choose an allowed model and thinking level suited to the judgment required: use lower cost and effort when extraction suffices, stronger reasoning for ambiguous decisions. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
 Work independently, then wait together on the IDs you need. Replies arrive automatically. Integrate supported findings; check gaps, conflicts and high-impact assumptions rather than repeating the investigation. Use sub_message on the same ID for related questions or changes: the child resumes its own Pi session. Resolve blockers before waiting again. Take over after a repeated failure.
 Escape leaves children running. /sub:stop pauses them. Resume selected tasks with sub_control or send corrections directly with sub_message. Keep material conclusions here before session changes. No acknowledgement or cleanup call is required.`;
 
@@ -60,14 +60,12 @@ export default function piSub(pi: ExtensionAPI): void {
   // Steering messages reach the parent only after its current tool calls, so
   // observing a child must not hold them back.
   let steers = 0;
-  const waits = new Set<AbortController>();
   let steerWatch: ReturnType<typeof setInterval> | undefined;
   // Pi queues a steering message once every input handler has returned and
   // announces that to no extension: look while one is expected and a wait is open.
   const yieldToSteering = () => {
-    if (steers && context?.hasPendingMessages())
-      for (const wait of waits) wait.abort();
-    const expected = steers > 0 && waits.size > 0;
+    if (steers && context?.hasPendingMessages()) coordinator.releaseWaits();
+    const expected = steers > 0 && coordinator.hasWaits;
     if (expected && !steerWatch) steerWatch = setInterval(yieldToSteering, 100);
     if (!expected && steerWatch) {
       clearInterval(steerWatch);
@@ -132,21 +130,11 @@ export default function piSub(pi: ExtensionAPI): void {
   ) => {
     if (steers && context?.hasPendingMessages())
       return coordinator.getMany(ids);
-    const yielded = new AbortController();
-    waits.add(yielded);
+    const waiting = coordinator.wait(ids, signal, timeoutMs);
     yieldToSteering();
     try {
-      return await coordinator.wait(
-        ids,
-        signal ? AbortSignal.any([signal, yielded.signal]) : yielded.signal,
-        timeoutMs,
-      );
-    } catch (error) {
-      if (yielded.signal.aborted && !signal?.aborted)
-        return coordinator.getMany(ids);
-      throw error;
+      return await waiting;
     } finally {
-      waits.delete(yielded);
       yieldToSteering();
     }
   };
@@ -248,17 +236,12 @@ export default function piSub(pi: ExtensionAPI): void {
   pi.on("turn_end", deliverAtBoundary);
   pi.on("agent_before_settle", deliverAtBoundary);
 
-  pi.registerCommand("sub:models", {
-    description:
-      "Choose the default model and approve alternatives for new subagent tasks.",
-    handler: configureModels,
-  });
   async function stopAll(ctx: ExtensionCommandContext) {
     setSuppressWake(true);
     let tasks: TaskView[];
     try {
       // Pause the entire selection before any exit can free a slot.
-      const pausing = coordinator.control("pause", "all");
+      const pausing = coordinator.pauseRunning();
       ctx.abort();
       [tasks] = await Promise.all([pausing, ctx.waitForIdle()]);
     } catch (error) {
@@ -310,13 +293,16 @@ export default function piSub(pi: ExtensionAPI): void {
       parameters: Type.Object(
         {
           prompt: Type.String({ minLength: 1 }),
-          model: Type.Optional(
-            Type.String({
-              minLength: 1,
-              description:
-                "Exact approved provider/model:thinking for this task and follow-ups. Omit for the user’s default.",
-            }),
-          ),
+          model: Type.String({
+            minLength: 1,
+            description:
+              "Exact allowed provider/model for this task and follow-ups.",
+          }),
+          thinking: Type.String({
+            minLength: 1,
+            description:
+              "Allowed thinking level for this model (e.g. off, low, medium, high).",
+          }),
           description: Type.Optional(
             Type.String({
               description:
@@ -331,7 +317,7 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
-          const execution = resolveModel(ctx, args.model);
+          const execution = resolveModel(ctx, args.model, args.thinking);
           const id = coordinator.start({
             prompt: args.prompt,
             description: args.description || args.prompt.slice(0, 80),
@@ -376,24 +362,16 @@ export default function piSub(pi: ExtensionAPI): void {
   );
   pi.registerTool(
     defineTool({
-      name: "sub_result",
-      ...taskToolRenderers("sub_result"),
-      label: "Subagent response",
+      name: "sub_wait",
+      ...taskToolRenderers("sub_wait"),
+      label: "Wait for subagents",
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Inspect current results by task ID without running a child, or page a report. wait joins in ID order with only new updates; a new question, failure, pause, timeout or steering releases it early. Optional finish gives up further contact with the group on a later turn after delivery.",
+        "Wait for selected tasks in ID order and return only new updates. A new question, failure, pause, timeout or steering releases the wait early.",
       parameters: Type.Object(
         {
-          ids: Type.Optional(taskIds),
-          report: Type.Optional(Type.String()),
-          offset: Type.Optional(
-            Type.Integer({ minimum: 0, description: "UTF-8 byte offset." }),
-          ),
-          limit: Type.Optional(
-            Type.Integer({ minimum: 4, maximum: REPORT_READ_BYTES }),
-          ),
-          wait: Type.Optional(Type.Boolean()),
+          ids: taskIds,
           timeout: Type.Optional(
             Type.Number({
               minimum: 0,
@@ -401,51 +379,77 @@ export default function piSub(pi: ExtensionAPI): void {
               description: "Wait timeout in seconds; default 30.",
             }),
           ),
-          finish: Type.Optional(Type.Boolean()),
         },
         { additionalProperties: false },
       ),
       async execute(_call, args, signal) {
         try {
           signal?.throwIfAborted();
-          if (args.report !== undefined) {
-            if (
-              args.ids !== undefined ||
-              args.wait !== undefined ||
-              args.finish !== undefined ||
-              args.timeout !== undefined
-            )
-              throw new Error(
-                "Report reads take report, offset and limit only.",
-              );
-            return charged(
-              readReport(
-                coordinator.reports,
-                args.report,
-                args.offset,
-                args.limit,
-              ),
-            );
-          }
-          if (
-            args.ids === undefined ||
-            args.offset !== undefined ||
-            args.limit !== undefined
-          )
-            throw new Error(
-              "Provide task IDs in ids, or a report ID with optional offset and limit.",
-            );
-          if (args.finish && (args.wait || args.timeout !== undefined))
-            throw new Error("Finish separately, without wait or timeout.");
-          if (args.finish) return respond(coordinator.acceptMany(args.ids));
-          if (args.wait)
-            return respond(
-              await observe(args.ids, signal, (args.timeout ?? 30) * 1000),
-              "wait",
-            );
-          if (args.timeout !== undefined)
-            throw new Error("Timeout requires wait.");
+          return respond(
+            await observe(args.ids, signal, (args.timeout ?? 30) * 1000),
+            "wait",
+          );
+        } catch (error) {
+          return failed(error);
+        }
+      },
+    }),
+  );
+  pi.registerTool(
+    defineTool({
+      name: "sub_inspect",
+      ...taskToolRenderers("sub_inspect"),
+      label: "Inspect subagents",
+      exposure: "model-only",
+      executionMode: "sequential",
+      description:
+        "Inspect current task snapshots by ID without waiting or running a child, including previously delivered replies.",
+      parameters: Type.Object(
+        { ids: taskIds },
+        { additionalProperties: false },
+      ),
+      async execute(_call, args, signal) {
+        try {
+          signal?.throwIfAborted();
           return respond(coordinator.getMany(args.ids));
+        } catch (error) {
+          return failed(error);
+        }
+      },
+    }),
+  );
+  pi.registerTool(
+    defineTool({
+      name: "sub_report",
+      ...taskToolRenderers("sub_report"),
+      label: "Read subagent report",
+      exposure: "model-only",
+      executionMode: "sequential",
+      description:
+        "Page a cached subagent report in plain text by UTF-8 byte offset.",
+      parameters: Type.Object(
+        {
+          report: Type.String({ minLength: 1 }),
+          offset: Type.Optional(
+            Type.Integer({ minimum: 0, description: "UTF-8 byte offset." }),
+          ),
+          limit: Type.Optional(
+            Type.Integer({ minimum: 4, maximum: REPORT_READ_BYTES }),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(_call, args, signal) {
+        try {
+          signal?.throwIfAborted();
+          return charged(
+            readReport(
+              coordinator.reports,
+              args.report,
+              args.offset,
+              args.limit,
+            ),
+          );
         } catch (error) {
           return failed(error);
         }
@@ -456,15 +460,14 @@ export default function piSub(pi: ExtensionAPI): void {
     defineTool({
       name: "sub_control",
       ...taskToolRenderers("sub_control"),
-      label: "Control tasks",
+      label: "Control subagents",
       exposure: "model-only",
       executionMode: "sequential",
       description:
-        "Pause, continue or stop selected tasks. Specify ids or all: true. Stop discards tasks without undoing work, except new outcomes that win the race.",
+        "Pause, continue or stop selected tasks. Stop discards tasks without undoing work, except new outcomes that win the race.",
       parameters: Type.Object(
         {
-          ids: Type.Optional(taskIds),
-          all: Type.Optional(Type.Literal(true)),
+          ids: taskIds,
           action: Type.Enum(["pause", "continue", "stop"], { type: "string" }),
         },
         { additionalProperties: false },
@@ -472,15 +475,7 @@ export default function piSub(pi: ExtensionAPI): void {
       async execute(_call, args, signal) {
         try {
           signal?.throwIfAborted();
-          const { ids, all } = args;
-          const target =
-            all === undefined
-              ? ids
-              : all === true && ids === undefined
-                ? "all"
-                : undefined;
-          if (!target) throw new Error("Specify either ids or all: true.");
-          return respond(await coordinator.control(args.action, target));
+          return respond(await coordinator.control(args.action, args.ids));
         } catch (error) {
           return failed(error);
         }

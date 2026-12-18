@@ -296,10 +296,7 @@ test("questions and failures lead, then breadth takes precedence over detail", (
 });
 
 test("small payloads keep all results on the wire but only eight prioritized diagnostics", () => {
-  const source = Symbol("source");
-  const seen = Object.assign(task({ status: "question", delivered: true }), {
-    [source]: {},
-  });
+  const seen = task({ status: "question", delivered: true });
   const tasks = [
     seen,
     ...Array.from({ length: 10 }, (_, i) =>
@@ -336,11 +333,10 @@ test("small payloads keep all results on the wire but only eight prioritized dia
       { id: "question", response: "A real reply" },
     ],
   });
-  expect(Object.getOwnPropertyDescriptor(wait.handoff[0], source)?.value).toBe(
-    seen[source],
+  expect(wait.handoff).toEqual(tasks.slice(-3));
+  expect(wait.result.details.tasks.find((t) => t.id === seen.id)).toMatchObject(
+    { preview: "", error: undefined, report: undefined },
   );
-  expect(wait.handoff[0]!.response).toBe("");
-  expect(wait.handoff.at(-1)).toBe(tasks.at(-1));
   expect(automatic.content).toContain("old-9");
 });
 
@@ -400,7 +396,13 @@ test("pages stay small even for escaped controls and preserve character boundari
     );
     expect(result.content[0]!.text).not.toContain("�");
     const next = result.details.report.next;
-    if (next === undefined) break;
+    if (next === undefined) {
+      expect(result.content[0]!.text).toContain("End of report.");
+      break;
+    }
+    expect(result.content[0]!.text).toContain(
+      `Next: sub_report({ report: "${ref.id}", offset: ${next} })`,
+    );
     offset = next;
   } while (true);
   expect(complete(ref.id)).toBe(text);

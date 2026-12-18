@@ -44,7 +44,8 @@ export interface Worker {
   onEvent(listener: (event: WorkerEvent) => void): () => void;
 }
 
-const excludedTools = "sub_task,sub_message,sub_result,sub_control";
+const excludedTools =
+  "sub_task,sub_message,sub_wait,sub_inspect,sub_report,sub_control";
 const stderrLimit = 16 * 1024;
 const killGrace = 1000;
 const drainGrace = 1000;
