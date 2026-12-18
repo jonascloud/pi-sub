@@ -486,7 +486,8 @@ export function readReport(
   offset?: number,
   limit?: number,
 ) {
-  const { text, ...page } = store.read(id, offset, limit);
+  const result = store.read(id, offset, limit);
+  const { text, ...page } = result;
   const next =
     page.next === undefined
       ? "End of report."
@@ -499,5 +500,6 @@ export function readReport(
       },
     ],
     details: { report: page },
+    structuredContent: result,
   };
 }

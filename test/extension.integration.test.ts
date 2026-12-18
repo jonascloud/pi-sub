@@ -1,4 +1,5 @@
 import { expect, onTestFinished, test, vi } from "vitest";
+import { contentText } from "@earendil-works/pi-ai";
 import {
   access,
   mkdir,
@@ -20,10 +21,12 @@ import { assistantTokens } from "./fixtures/journal.ts";
 // Real parent and child Pi processes. Only the provider is scripted.
 async function host({
   enabledModels,
+  codemode = false,
   trusted = true,
   env = {},
 }: {
   enabledModels?: string[];
+  codemode?: boolean;
   trusted?: boolean;
   env?: Record<string, string>;
 } = {}) {
@@ -59,6 +62,7 @@ async function host({
     JSON.stringify({
       extensions: [resolve("test/fixtures/provider.js"), resolve("index.ts")],
       ...(enabledModels ? { enabledModels } : {}),
+      ...(codemode ? { defaultTools: ["+codemode"] } : {}),
     }),
   );
   await client.start();
@@ -114,6 +118,13 @@ async function host({
     release: () => writeFile(gate, ""),
     ask,
     askAtTool,
+    script: async (code: string, isError = false) => {
+      await ask(`codemode:${code}`);
+      const result = await lastTool("codemode");
+      const output = contentText(result.content);
+      expect(result.isError, output).toBe(isError);
+      return output;
+    },
     lastTool,
     toolJson,
     workerStarts: () => readFile(starts, "utf8"),
@@ -159,6 +170,84 @@ function nextToolCall(client: RpcClient, name: string) {
     (e) => e.type === "tool_execution_start" && e.toolName === name,
   );
 }
+
+test("codemode can fan out a shared prompt and page reports, but only the parent can take delivery", async () => {
+  const h = await host({
+    codemode: true,
+    enabledModels: ["worker-test/fake", "worker-test/other"],
+    env: { WORKER_TEST_MODEL_TRACE: "1" },
+  });
+  await writeFile(join(h.cwd, "probe"), "integration:large-response");
+  const output = await h.script(`
+    const names = ALL_TOOLS.map(t => t.name).filter(n => n.startsWith("sub_")).sort();
+    const prompt = await tools.read({ path: "probe" });
+    const tasks = await Promise.all(["fake", "other"].map(model =>
+      tools.sub_task({ model: "worker-test/" + model, thinking: "off", prompt })
+    ));
+    return "tools=" + names.join(",") + " " + tasks.map(t => t.id).join(",");
+  `);
+  const match = output.match(/tools=sub_report,sub_task (t\d+),(t\d+)/);
+  expect(match, output).not.toBeNull();
+  const ids = match!.slice(1);
+  const { states, updates } = await h.waitWithRelease(ids, "release-child");
+  expect(states).toEqual(["ready", "ready"]);
+  expect(updates.map((u: { id: string }) => u.id)).toEqual(ids);
+  expect(
+    (await readFile(join(h.cwd, "model-requests"), "utf8"))
+      .trim()
+      .split("\n")
+      .sort(),
+  ).toEqual(["worker-test/fake:off", "worker-test/other:off"]);
+  expect(await h.replies()).toHaveLength(0);
+  const report = updates[0].report;
+  const summary = await h.script(`
+    const report = ${JSON.stringify(report.id)};
+    const first = await tools.sub_report({ report });
+    const last = await tools.sub_report({ report, offset: first.next });
+    const task = JSON.parse(first.text + last.text);
+    return [task.id, task.response.length, last.bytes, last.next === undefined].join(":");
+  `);
+  expect(summary).toContain(
+    `${ids[0]}:${"oversized response ".repeat(300).length}:${report.bytes}:true`,
+  );
+}, 30000);
+
+test("a failed script cannot swallow a started child's automatic reply", async () => {
+  const h = await host({ codemode: true });
+  const output = await h.script(
+    `
+    await tools.sub_task({ model: "worker-test/fake", thinking: "off", prompt: "integration:gated" });
+    throw new Error("probe interrupted");
+  `,
+    true,
+  );
+  expect(output).toContain("probe interrupted");
+  await h.release();
+  await vi.waitFor(async () => {
+    expect(await h.replies()).toMatchObject([
+      {
+        details: {
+          tasks: [{ id: expect.any(String), preview: "fake response" }],
+        },
+      },
+    ]);
+  }, 10000);
+}, 20000);
+
+test("a script cannot enqueue unbounded work in one turn", async () => {
+  const h = await host({ codemode: true });
+  const output = await h.script(`
+    const results = await Promise.allSettled(Array.from({ length: 9 }, () =>
+      tools.sub_task({ model: "worker-test/fake", thinking: "off", prompt: "integration:gated" })
+    ));
+    return results.map(r => r.status === "fulfilled" ? r.value.status : r.reason.message).sort().join("|");
+  `);
+  expect(output).toContain("Already started 8 tasks this turn");
+  expect(output).toContain(
+    "active|active|active|active|queued|queued|queued|queued",
+  );
+  expect(await h.start("start-gated")).toMatchObject({ status: "queued" });
+}, 20000);
 
 test("switching the session model affects only new tasks, not continuations", async () => {
   const h = await host({ env: { WORKER_TEST_MODEL_TRACE: "1" } });

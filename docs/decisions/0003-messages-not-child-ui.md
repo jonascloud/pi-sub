@@ -23,6 +23,12 @@ Batch outstanding replies into one persisted message at native turn boundaries, 
 
 Steering reaches the parent only after its current tools finish. It releases every wait without stopping children. Pi announces neither the queueing nor the withdrawal of a steering message, so an open wait checks for it while one is expected. Aborting remains an interruption.
 
+## Nested calls
+
+Expose only `sub_task` and `sub_report` as Pi `direct` tools. A script can construct assignments and process frozen evidence. Neither operation takes delivery. Keep waiting, inspection, follow-ups and control `model-only`: nested results go to the caller, not the parent transcript. A script that filters a result or fails after observing it must not suppress a new reply or enable its replacement. Once started, a task belongs to the parent session, not the script.
+
+Bound one decision to eight successful starts across direct and nested calls. A short loop can otherwise enqueue arbitrary work despite the four-process limit ([0002](0002-process-lifetime-and-interruption.md)). Allow two waves of workers per decision; reject further starts individually without rolling back earlier ones. This is neither a session quota nor a spending limit.
+
 ## Instructions and presentation
 
 Keep guidance in a stable system-prompt section and operation-specific tool contracts. Task state belongs in conversation, not the cached prompt prefix. Record a user stop as a bounded event with the newly paused task IDs. This gives the next parent turn a precise selection without repeating the event on later requests. The model list reflects Pi's current session scope and catalog ([0004](0004-delegation-settings.md)), never individual task requests or token counters. Some providers resend the whole conversation uncached when the prefix changes. The parent frames the problem and integrates the work. Delegate independently useful results, not individual files or steps. Group related investigation when it avoids repeated setup and synthesis. Briefings give scope, success criteria and decisive context, not another copy of native instructions.

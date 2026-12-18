@@ -100,6 +100,12 @@ async function respond({ messages }, { signal } = {}) {
         );
       }
       switch (scenario) {
+        case "codemode":
+          return call(
+            fauxToolCall("codemode", {
+              code: prompt.slice("integration:codemode:".length),
+            }),
+          );
         case "batch":
           return call(
             task(undefined, "First review"),

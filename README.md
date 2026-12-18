@@ -72,6 +72,21 @@ sub_wait({ ids: [a, b] })
 
 If a saved answer wins the race with a correction, the answer stands and the correction is rejected. If the outgoing execution fails while winding down, the correction is marked unsent. Its report contains the previous error and any partial answer, not an answer to the correction.
 
+### Codemode
+
+With Pi's `codemode` enabled, scripts can start tasks and read reports. For example, given two allowed model IDs in `modelsToCompare` that both support `low`:
+
+```js
+const prompt = await tools.read({ path: "review-prompt.md" });
+return await Promise.allSettled(modelsToCompare.map(model =>
+  tools.sub_task({ model, thinking: "low", prompt, description: model })
+));
+```
+
+Each successful start returns `{ id, status }` immediately. One assistant turn can start up to eight new tasks across direct calls and scripts; four workers can run concurrently. Excess starts fail individually. A failed script does not undo successful starts. Return the IDs and avoid blindly retrying a batch.
+
+Use `sub_wait`, `sub_inspect`, `sub_message` and `sub_control` directly from the parent, outside scripts. Replies still arrive automatically. Given a report ID, `await tools.sub_report({ report })` returns `{ id, bytes, offset, text, next? }`. Pass `next` as the next byte offset until absent. Reading a page does not consume an outcome.
+
 ### Reports
 
 Use the task ID to revisit an answer without starting an execution. Each task retains up to 2 KiB of its current answer independently of report eviction. Longer replies initially carry a 512-byte preview. Failures include up to 240 bytes of error. Failures and shortened answers link to the original execution report when available.

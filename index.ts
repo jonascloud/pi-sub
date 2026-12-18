@@ -24,6 +24,8 @@ import { REPORT_READ_BYTES } from "./src/report-store.ts";
 import { renderReplies, taskToolRenderers } from "./src/views.ts";
 import { mountWidget } from "./src/widget.ts";
 
+const MAX_STARTS_PER_TURN = 8;
+
 const taskIds = Type.Array(Type.String({ minLength: 1 }), {
   minItems: 1,
   uniqueItems: true,
@@ -31,6 +33,7 @@ const taskIds = Type.Array(Type.String({ minLength: 1 }), {
 
 /** One stable instruction section; replies carry observations, not a manual. */
 const guidance = `Keep the user's goals, cross-cutting decisions and synthesis here. Preserve quality first. Delegate to keep bulky working context out of this conversation or reduce total inference cost, including verification and rework. Use direct tools for cheap checks. Choose an allowed model and thinking level suited to the judgment required: use lower cost and effort when extraction suffices, stronger reasoning for ambiguous decisions. Give each child a coherent area, the question to resolve, constraints and success criteria. Children share files and native instructions, not your conversation or UI. Share paths and relevant decisions. Use one writer per area.
+Of the subagent tools, only sub_task and sub_report work in codemode. Return task IDs from scripts; started tasks survive script failure.
 Work independently, then wait together on the IDs you need. Replies arrive automatically. Integrate supported findings; check gaps, conflicts and high-impact assumptions rather than repeating the investigation. Use sub_message on the same ID for related questions or changes: the child resumes its own Pi session. Resolve blockers before waiting again. Take over after a repeated failure.
 Escape leaves children running. /sub:stop pauses them. Resume selected tasks with sub_control or send corrections directly with sub_message. Keep material conclusions here before session changes. No acknowledgement or cleanup call is required.`;
 
@@ -232,7 +235,11 @@ export default function piSub(pi: ExtensionAPI): void {
     return entries ? { entries, continue: true } : undefined;
   };
   // All tool calls in one assistant response share a single decision.
-  pi.on("turn_start", () => coordinator.beginTurn());
+  let startsThisTurn = 0;
+  pi.on("turn_start", () => {
+    startsThisTurn = 0;
+    coordinator.beginTurn();
+  });
   pi.on("turn_end", deliverAtBoundary);
   pi.on("agent_before_settle", deliverAtBoundary);
 
@@ -287,9 +294,13 @@ export default function piSub(pi: ExtensionAPI): void {
       name: "sub_task",
       ...taskToolRenderers("sub_task"),
       label: "Subagent",
-      exposure: "model-only",
+      exposure: "direct",
       executionMode: "sequential",
-      description: "Start a background task and return its ID.",
+      description: `Start a background task and return its ID. Up to ${MAX_STARTS_PER_TURN} new tasks per assistant turn across all calls and scripts.`,
+      outputSchema: Type.Object({
+        id: Type.String(),
+        status: Type.Enum(["active", "queued"], { type: "string" }),
+      }),
       parameters: Type.Object(
         {
           prompt: Type.String({ minLength: 1 }),
@@ -317,6 +328,10 @@ export default function piSub(pi: ExtensionAPI): void {
           signal?.throwIfAborted();
           if (!ctx.isProjectTrusted())
             throw new Error("Trust this project before starting subagents.");
+          if (startsThisTurn >= MAX_STARTS_PER_TURN)
+            throw new Error(
+              `Already started ${MAX_STARTS_PER_TURN} tasks this turn. Review existing work before starting more next turn.`,
+            );
           const execution = resolveModel(ctx, args.model, args.thinking);
           const id = coordinator.start({
             prompt: args.prompt,
@@ -329,7 +344,12 @@ export default function piSub(pi: ExtensionAPI): void {
               args: ["--approve"],
             },
           });
-          return respond(coordinator.get(id));
+          startsThisTurn++;
+          const task = coordinator.get(id);
+          return {
+            ...respond(task),
+            structuredContent: { id, status: task.status },
+          };
         } catch (error) {
           return failed(error);
         }
@@ -423,8 +443,15 @@ export default function piSub(pi: ExtensionAPI): void {
       name: "sub_report",
       ...taskToolRenderers("sub_report"),
       label: "Read subagent report",
-      exposure: "model-only",
+      exposure: "direct",
       executionMode: "sequential",
+      outputSchema: Type.Object({
+        id: Type.String(),
+        bytes: Type.Integer(),
+        offset: Type.Integer(),
+        next: Type.Optional(Type.Integer()),
+        text: Type.String(),
+      }),
       description:
         "Page a cached subagent report in plain text by UTF-8 byte offset.",
       parameters: Type.Object(
